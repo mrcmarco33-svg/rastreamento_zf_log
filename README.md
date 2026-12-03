@@ -2,6 +2,13 @@
 
 Esta versão substitui o SQLite por **Supabase PostgreSQL** e o login local por **Supabase Auth**.
 
+## Atualização V7 — início da expedição
+
+Execute `migrations/v7_inicio_expedicao.sql` no SQL Editor do Supabase (depois da V6).
+
+- A página **Datas** (antiga "Data de frete") ganhou a aba **Início da expedição**: tabela editável com prévia das alterações.
+- Nova permissão especial **Alterar início da expedição**, marcada por usuário em *Administração*. Alterar o número do pedido continua exigindo "Editar vínculos".
+
 ## Atualização V6 — data de frete e exclusão
 
 Execute `migrations/v6_frete_e_exclusao.sql` no SQL Editor do Supabase (depois da V5).
