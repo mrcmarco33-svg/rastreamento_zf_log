@@ -397,13 +397,16 @@ PERMISSIONS = {
     "can_edit_links": "Editar vínculos",
     "can_edit_freight": "Alterar data de frete",
     "can_delete_records": "Excluir registros",
+    "can_edit_start_date": "Alterar início da expedição",
 }
 
 
 def select_profiles(client, user_id=None, order=None):
     """Lê perfis com as colunas de permissão existentes no banco (tolerante a migrações pendentes).
     Devolve (linhas, lista de colunas de permissão disponíveis)."""
-    for extra in (list(PERMISSIONS), ["can_edit_links"], []):
+    names = list(PERMISSIONS)
+    # Tenta da lista completa para a menor (colunas criadas pelas migrações V5, V6 e V7).
+    for extra in (names, names[:3], names[:1], []):
         cols = PROFILE_COLS + "".join("," + c for c in extra)
         try:
             if user_id is not None:
@@ -1431,10 +1434,14 @@ def _tab_editar_pedido(orders):
         c1, c2 = st.columns(2)
         new_number = c1.text_input("Número do pedido", value=current_number)
         start_dt = pd.to_datetime(row["expedition_start"], errors="coerce")
+        old_start = start_dt.date() if pd.notna(start_dt) else None
+        can_start = user_can("can_edit_start_date")
         new_start = c2.date_input(
             "Início da expedição",
-            value=start_dt.date() if pd.notna(start_dt) else today_local(),
+            value=old_start or today_local(),
             format="DD/MM/YYYY",
+            disabled=not can_start,
+            help=None if can_start else "Requer a permissão “Alterar início da expedição”.",
         )
         save = st.form_submit_button("Salvar dados do pedido", type="primary")
     if save:
@@ -1443,13 +1450,18 @@ def _tab_editar_pedido(orders):
             st.error("Informe o número do pedido.")
         else:
             try:
-                DB.table("orders").update({
-                    "order_number": new_number,
-                    "expedition_start": new_start.isoformat(),
-                }).eq("id", oid).execute()
-                invalidate_cache()
-                audit("ORDER_UPDATED", f"Pedido {current_number} → {new_number}; início {new_start.isoformat()}.")
-                flash("Pedido atualizado.")
+                upd = {}
+                if new_number != current_number:
+                    upd["order_number"] = new_number
+                if can_start and new_start != old_start:
+                    upd["expedition_start"] = new_start.isoformat()
+                if upd:
+                    DB.table("orders").update(upd).eq("id", oid).execute()
+                    invalidate_cache()
+                    audit("ORDER_UPDATED", f"Pedido {current_number}: " + ", ".join(f"{k}={v}" for k, v in upd.items()))
+                    flash("Pedido atualizado.")
+                else:
+                    flash("Nenhuma alteração.", "info")
                 st.rerun()
             except Exception as exc:
                 if "duplicate" in str(exc).lower() or "unique" in str(exc).lower():
@@ -1669,21 +1681,104 @@ def set_manual_freight(nfs, new_date):
     invalidate_cache()
 
 
-def page_data_frete():
-    if not user_can("can_edit_freight"):
-        page_header("Data de frete", "Ajuste manual da Data Frete")
-        st.error("Seu usuário não tem permissão para alterar a data de frete. Peça a um administrador.")
+def set_expedition_start(order_ids, new_date):
+    for part in chunks([int(i) for i in order_ids], 200):
+        DB.table("orders").update({"expedition_start": new_date.isoformat()}).in_("id", part).execute()
+    invalidate_cache()
+
+
+def _start_date_tab():
+    orders = load_orders()
+    if orders.empty:
+        st.info("Nenhum pedido cadastrado.")
+        return
+    st.caption("O início da expedição é a base da contagem de dias até o frete. Altere a coluna **Início da expedição** "
+               "e clique em **Salvar datas de início**.")
+    search = st.text_input("Buscar pedido", key="st_search")
+    view = orders.copy()
+    if search:
+        view = view[view["order_number"].astype(str).str.contains(search.strip(), case=False, regex=False)]
+    view = view.reset_index(drop=True)
+    if view.empty:
+        st.info("Nenhum pedido encontrado.")
+        return
+    original = pd.DataFrame({
+        "id": view["id"].astype(int),
+        "Pedido": view["order_number"].astype(str),
+        "Início da expedição": pd.to_datetime(view["expedition_start"], errors="coerce"),
+        "Qtd. NFs": view["qtd_nfs"],
+    })
+    version = st.session_state.get("st_version", 0)
+    edited = st.data_editor(
+        original,
+        key=f"st_editor_{version}_{search}",
+        hide_index=True,
+        use_container_width=True,
+        num_rows="fixed",
+        disabled=["id", "Pedido", "Qtd. NFs"],
+        column_config={
+            "id": None,
+            "Início da expedição": st.column_config.DateColumn("Início da expedição ✏️", format="DD/MM/YYYY", required=True),
+        },
+    )
+    old_vals = pd.to_datetime(original["Início da expedição"], errors="coerce").dt.date
+    new_vals = pd.to_datetime(edited["Início da expedição"], errors="coerce").dt.date
+    changed = [i for i in range(len(original)) if not pd.isna(new_vals.iloc[i]) and new_vals.iloc[i] != old_vals.iloc[i]]
+    if not changed:
+        st.caption("Nenhuma alteração pendente.")
+        return
+    diff = pd.DataFrame({
+        "Pedido": original["Pedido"].iloc[changed].values,
+        "De": [fmt_date_br(old_vals.iloc[i]) for i in changed],
+        "Para": [fmt_date_br(new_vals.iloc[i]) for i in changed],
+    })
+    st.warning(f"{len(diff)} alteração(ões) pendente(s):")
+    st.dataframe(diff, hide_index=True, use_container_width=True)
+    b1, b2, _ = st.columns([1, 1, 3])
+    if b1.button("💾 Salvar datas de início", type="primary", use_container_width=True, key="st_save"):
+        try:
+            groups = {}
+            for i in changed:
+                groups.setdefault(new_vals.iloc[i], []).append(int(original["id"].iloc[i]))
+            for d, ids in groups.items():
+                set_expedition_start(ids, d)
+            audit("EXPEDITION_START_UPDATED", "; ".join(f"Pedido {r.Pedido}: {r.De} → {r.Para}" for r in diff.itertuples()))
+            st.session_state["st_version"] = version + 1
+            flash(f"{len(diff)} data(s) de início atualizada(s).")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Não foi possível salvar: {exc}")
+    if b2.button("Descartar", use_container_width=True, key="st_discard"):
+        st.session_state["st_version"] = version + 1
+        st.rerun()
+
+
+def page_datas():
+    can_freight = user_can("can_edit_freight")
+    can_start = user_can("can_edit_start_date")
+    if not (can_freight or can_start):
+        page_header("Datas", "Data Frete e início da expedição")
+        st.error("Seu usuário não tem permissão para alterar datas. Peça a um administrador.")
         st.stop()
-    page_header("Data de frete", "Ajuste manual da Data Frete das notas fiscais")
+    page_header("Datas", "Ajuste da Data Frete e do início da expedição")
+    names = (["Data Frete por NF", "Data Frete por pedido"] if can_freight else []) + (["Início da expedição"] if can_start else [])
+    tabs = dict(zip(names, st.tabs(names)))
+    if can_freight:
+        _freight_tabs(tabs["Data Frete por NF"], tabs["Data Frete por pedido"])
+    if can_start:
+        with tabs["Início da expedição"]:
+            _start_date_tab()
+
+
+def _freight_tabs(tab_nf, tab_pedido):
     base = load_freight_table()
     if base.empty:
-        st.info("Nenhuma NF cadastrada ainda.")
+        with tab_nf:
+            st.info("Nenhuma NF cadastrada ainda.")
         return
-    st.caption("A data ajustada substitui a informada pela transportadora em todo o app (painel, kanban e contagem de dias) "
-               "e **não é sobrescrita** pelas próximas importações. Deixe em branco para voltar a usar a data da transportadora.")
-
-    tab_nf, tab_pedido = st.tabs(["Por nota fiscal", "Por pedido"])
     with tab_nf:
+        st.caption("A data ajustada substitui a informada pela transportadora em todo o app (painel, kanban e contagem de dias) "
+                   "e **não é sobrescrita** pelas próximas importações. Deixe em branco para voltar a usar a data da transportadora.")
         c1, c2 = st.columns([2, 1])
         search = c1.text_input("Buscar NF, pedido ou destinatário", key="fr_search")
         mode = c2.radio("Mostrar", ["Todas", "Sem Data Frete", "Ajustadas"], horizontal=True, key="fr_mode")
@@ -2167,8 +2262,8 @@ if role in ("admin", "operator"):
     ]
 if can_edit_links():
     operacao.append(st.Page(page_editar_vinculos, title="Editar vínculos", icon=":material/edit_note:", url_path="editar-vinculos"))
-if user_can("can_edit_freight"):
-    operacao.append(st.Page(page_data_frete, title="Data de frete", icon=":material/event:", url_path="data-frete"))
+if user_can("can_edit_freight") or user_can("can_edit_start_date"):
+    operacao.append(st.Page(page_datas, title="Datas", icon=":material/event:", url_path="datas"))
 if role in ("admin", "operator"):
     operacao.append(st.Page(page_importar, title="Importar rastreio", icon=":material/upload_file:", url_path="importar"))
 if user_can("can_delete_records"):
