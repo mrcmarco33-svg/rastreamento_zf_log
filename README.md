@@ -2,6 +2,14 @@
 
 Esta versão substitui o SQLite por **Supabase PostgreSQL** e o login local por **Supabase Auth**.
 
+## Atualização V6 — data de frete e exclusão
+
+Execute `migrations/v6_frete_e_exclusao.sql` no SQL Editor do Supabase (depois da V5).
+
+- **Data de frete**: ajuste manual da Data Frete por NF ou para todas as NFs de um pedido. A data ajustada vale em todo o app e não é sobrescrita pela importação; apagar o ajuste volta a usar a data da transportadora.
+- **Excluir registros**: exclusão de pedidos (com ou sem as NFs) e de NFs (com rastreio e histórico). NFs excluídas podem ir para a lista de **ignoradas**, para não voltarem na próxima importação.
+- **Permissões especiais** em *Administração*: Editar vínculos, Alterar data de frete e Excluir registros, marcadas por usuário. Administradores sempre têm todas. As regras também são aplicadas no banco.
+
 ## Atualização V5.1 — permissões e melhorias
 
 **Antes de usar, execute `migrations/v5_permissoes_e_correcoes.sql` no SQL Editor do Supabase** (uma vez; pode ser reexecutado sem problemas). Ele:
