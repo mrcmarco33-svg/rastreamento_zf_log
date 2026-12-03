@@ -5,7 +5,8 @@ import base64
 import hashlib
 from io import BytesIO
 from pathlib import Path
-from datetime import datetime, date, timezone
+from datetime import datetime, date, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -51,7 +52,7 @@ st.markdown(
     f"""
 <style>
 :root {{ --gree: {GREE_BLUE}; --gree-dark: {GREE_BLUE_DARK}; }}
-[data-testid="stMainBlockContainer"], .block-container {{ padding-top: 1.2rem; max-width: 1400px; }}
+[data-testid="stMainBlockContainer"], .block-container {{ padding-top: 4.2rem; max-width: 1400px; }}
 /* Barra lateral */
 [data-testid="stSidebar"] {{ background: #FFFFFF; border-right: 1px solid #E6EAF2; }}
 [data-testid="stSidebarNav"] {{ padding-top: .25rem; }}
@@ -263,6 +264,13 @@ def ensure_config():
 
 ensure_config()
 
+# Fuso horário em que a transportadora informa as datas/horas das ocorrências.
+APP_TIMEZONE = _secret("APP_TIMEZONE", "America/Manaus")
+try:
+    APP_TZ = ZoneInfo(APP_TIMEZONE)
+except Exception:
+    APP_TZ = ZoneInfo("America/Manaus")
+
 
 def anon_client():
     return create_client(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY)
@@ -333,6 +341,34 @@ def utc_now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+# Tabelas operacionais lidas por todos os perfis ativos (mesmo resultado sob RLS).
+# Ficam em cache por 2 minutos e o cache é limpo após qualquer gravação.
+CACHEABLE_TABLES = {"orders", "invoices", "tracking_current", "imports"}
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_rows(table, columns, order, desc):
+    return fetch_all(DB, table, columns, order=order, desc=desc)
+
+
+def get_rows(table, columns="*", order=None, desc=False):
+    if table in CACHEABLE_TABLES:
+        return _cached_rows(table, columns, order, desc)
+    return fetch_all(DB, table, columns, order=order, desc=desc)
+
+
+def invalidate_cache():
+    _cached_rows.clear()
+
+
+def ts_value(value):
+    """Converte texto ISO em Timestamp UTC para comparações seguras."""
+    if not value:
+        return None
+    ts = pd.to_datetime(value, errors="coerce", utc=True)
+    return None if pd.isna(ts) else ts
+
+
 # -----------------------------
 # Autenticação / perfis
 # -----------------------------
@@ -354,17 +390,30 @@ def lookup_email(login_value):
     return response.data[0].get("email")
 
 
+PROFILE_COLS = "id,username,email,full_name,role,is_active,created_at,last_login"
+
+
 def load_profile(user_id, client=None):
     client = client or authenticated_client()
     if client is None:
         return None
-    response = (
-        client.table("profiles")
-        .select("id,username,email,full_name,role,is_active,created_at,last_login")
-        .eq("id", user_id)
-        .limit(1)
-        .execute()
-    )
+    try:
+        response = (
+            client.table("profiles")
+            .select(PROFILE_COLS + ",can_edit_links")
+            .eq("id", user_id)
+            .limit(1)
+            .execute()
+        )
+    except Exception:
+        # Banco ainda sem a migração V5 (coluna can_edit_links).
+        response = (
+            client.table("profiles")
+            .select(PROFILE_COLS)
+            .eq("id", user_id)
+            .limit(1)
+            .execute()
+        )
     return response.data[0] if response.data else None
 
 
@@ -419,6 +468,11 @@ def require_role(*roles):
         st.stop()
 
 
+def can_edit_links(user=None):
+    user = user or st.session_state.get("auth_user") or {}
+    return user.get("role") == "admin" or bool(user.get("can_edit_links"))
+
+
 DB = ensure_logged_in()
 CURRENT_USER = st.session_state["auth_user"]
 
@@ -436,7 +490,14 @@ def clean_scalar(v):
         pass
     if isinstance(v, float) and v.is_integer():
         return str(int(v))
-    return str(v).strip()
+    s = str(v).strip()
+    # Planilhas exportadas para Excel trazem textos como ="37095" — remove o invólucro.
+    m = re.fullmatch(r'=\s*"(.*)"', s)
+    if m:
+        s = m.group(1).strip()
+    elif s.startswith("="):
+        s = s.lstrip("=").strip().strip('"').strip()
+    return s
 
 
 def split_nfs(value):
@@ -446,7 +507,7 @@ def split_nfs(value):
     parts = re.split(r"[,;/\n]+", s)
     result = []
     for p in parts:
-        p = p.strip()
+        p = p.strip().lstrip("=").strip().strip('"').strip("'").strip()
         if not p:
             continue
         if re.fullmatch(r"\d+\.0", p):
@@ -469,8 +530,8 @@ def iso_or_none(dt):
     if not dt:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.isoformat()
+        dt = dt.replace(tzinfo=APP_TZ)
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 def read_tracking_csv(uploaded):
@@ -539,41 +600,96 @@ def tracking_payload(nf, row, filename):
     }
 
 
-def import_csv(frame, filename):
+def is_newer_or_equal(new_ts, old_ts):
+    """Regra de atualização do rastreio atual: a ocorrência nova precisa ser igual ou mais recente."""
+    new_v, old_v = ts_value(new_ts), ts_value(old_ts)
+    if new_v is not None:
+        return old_v is None or new_v >= old_v
+    return old_v is None
+
+
+def build_import_data(frame, filename, now=None):
+    """Lê o CSV e devolve NFs, histórico (por hash) e a ocorrência mais recente de cada NF no arquivo."""
     missing = REQUIRED_COLS - set(frame.columns)
     if missing:
         raise ValueError("Colunas obrigatórias ausentes: " + ", ".join(sorted(missing)))
-
-    now = utc_now_iso()
-    rows_read = len(frame)
+    now = now or utc_now_iso()
     nf_mentions = 0
-
     invoice_numbers = []
     history_by_hash = {}
     newest_from_file = {}
 
     for _, row in frame.iterrows():
-        nfs = split_nfs(row.get("Notas Fiscais", ""))
-        for nf in nfs:
+        for nf in split_nfs(row.get("Notas Fiscais", "")):
             nf_mentions += 1
             invoice_numbers.append(nf)
             p = tracking_payload(nf, row, filename)
             h = make_hash(nf, row)
             history_payload = dict(p)
             history_payload.pop("updated_at", None)
-            history_by_hash[h] = {
-                **history_payload,
-                "row_hash": h,
-                "imported_at": now,
-            }
+            history_by_hash[h] = {**history_payload, "row_hash": h, "imported_at": now}
 
             existing = newest_from_file.get(nf)
-            old_ts = (existing or {}).get("occurrence_ts") or ""
-            new_ts = p.get("occurrence_ts") or ""
-            if existing is None or (new_ts and new_ts >= old_ts) or (not old_ts and not new_ts):
+            if existing is None or is_newer_or_equal(p.get("occurrence_ts"), existing.get("occurrence_ts")):
                 newest_from_file[nf] = p
 
-    unique_nfs = sorted(set(invoice_numbers))
+    return {
+        "now": now,
+        "nf_mentions": nf_mentions,
+        "unique_nfs": sorted(set(invoice_numbers)),
+        "history_by_hash": history_by_hash,
+        "newest_from_file": newest_from_file,
+    }
+
+
+def preview_import(frame, filename):
+    """Compara o arquivo com o que já está no banco, sem gravar nada."""
+    data = build_import_data(frame, filename)
+    invoices = {r["nf_number"]: r.get("order_id") for r in get_rows("invoices", "nf_number,order_id")}
+    orders = {o["id"]: o["order_number"] for o in get_rows("orders", "id,order_number")}
+    current = {
+        r["nf_number"]: r
+        for r in get_rows("tracking_current", "nf_number,ultima_ocorrencia,occurrence_ts")
+    }
+    new_nfs = [nf for nf in data["unique_nfs"] if nf not in invoices]
+    changes = []
+    for nf, p in data["newest_from_file"].items():
+        old = current.get(nf)
+        if old is None:
+            continue
+        old_occ = old.get("ultima_ocorrencia") or ""
+        new_occ = p.get("ultima_ocorrencia") or ""
+        if new_occ != old_occ and is_newer_or_equal(p.get("occurrence_ts"), old.get("occurrence_ts")):
+            changes.append({
+                "NF": nf,
+                "Pedido": orders.get(invoices.get(nf), ""),
+                "Status anterior": classify_status(old_occ),
+                "Status novo": classify_status(new_occ),
+                "Ocorrência anterior": old_occ,
+                "Ocorrência nova": new_occ,
+            })
+    changes_df = pd.DataFrame(changes, columns=["NF", "Pedido", "Status anterior", "Status novo", "Ocorrência anterior", "Ocorrência nova"])
+    delivered = int(((changes_df["Status novo"] == "Entregue") & (changes_df["Status anterior"] != "Entregue")).sum()) if not changes_df.empty else 0
+    attention = int(((changes_df["Status novo"] == "Atenção") & (changes_df["Status anterior"] != "Atenção")).sum()) if not changes_df.empty else 0
+    same_name = [r for r in get_rows("imports", "filename,imported_at", order="id", desc=True) if r.get("filename") == filename]
+    return {
+        "nfs": len(data["unique_nfs"]),
+        "new_nfs": new_nfs,
+        "changes": changes_df,
+        "delivered": delivered,
+        "attention": attention,
+        "same_name": same_name,
+    }
+
+
+def import_csv(frame, filename):
+    data = build_import_data(frame, filename)
+    now = data["now"]
+    rows_read = len(frame)
+    nf_mentions = data["nf_mentions"]
+    unique_nfs = data["unique_nfs"]
+    history_by_hash = data["history_by_hash"]
+    newest_from_file = data["newest_from_file"]
 
     # Descobre NFs já existentes para contabilizar novas inclusões.
     existing_nfs = set()
@@ -583,17 +699,10 @@ def import_csv(frame, filename):
         res = DB.table("invoices").select("nf_number").in_("nf_number", part).execute()
         existing_nfs.update(r["nf_number"] for r in (res.data or []))
 
-    invoice_payloads = [
-        {"nf_number": nf, "first_seen_at": now}
-        for nf in unique_nfs
-    ]
+    invoice_payloads = [{"nf_number": nf, "first_seen_at": now} for nf in unique_nfs]
     for part in chunks(invoice_payloads, 200):
         if part:
-            DB.table("invoices").upsert(
-                part,
-                on_conflict="nf_number",
-                ignore_duplicates=True,
-            ).execute()
+            DB.table("invoices").upsert(part, on_conflict="nf_number", ignore_duplicates=True).execute()
 
     # Histórico: primary key row_hash evita duplicação mesmo reimportando o arquivo.
     history_rows = list(history_by_hash.values())
@@ -607,11 +716,7 @@ def import_csv(frame, filename):
 
     for part in chunks(history_rows, 150):
         if part:
-            DB.table("tracking_history").upsert(
-                part,
-                on_conflict="row_hash",
-                ignore_duplicates=True,
-            ).execute()
+            DB.table("tracking_history").upsert(part, on_conflict="row_hash", ignore_duplicates=True).execute()
 
     # Atualiza somente se a nova ocorrência for mais recente.
     current_existing = {}
@@ -622,18 +727,10 @@ def import_csv(frame, filename):
         for r in res.data or []:
             current_existing[r["nf_number"]] = r.get("occurrence_ts")
 
-    current_updates = []
-    for nf, p in newest_from_file.items():
-        old_ts = current_existing.get(nf) or ""
-        new_ts = p.get("occurrence_ts") or ""
-        should_update = nf not in current_existing
-        if new_ts and (not old_ts or new_ts >= old_ts):
-            should_update = True
-        elif not new_ts and not old_ts:
-            should_update = True
-        if should_update:
-            current_updates.append(p)
-
+    current_updates = [
+        p for nf, p in newest_from_file.items()
+        if nf not in current_existing or is_newer_or_equal(p.get("occurrence_ts"), current_existing.get(nf))
+    ]
     for part in chunks(current_updates, 150):
         if part:
             DB.table("tracking_current").upsert(part, on_conflict="nf_number").execute()
@@ -649,6 +746,7 @@ def import_csv(frame, filename):
         "new_history_records": new_history,
         "imported_by": CURRENT_USER.get("id"),
     }).execute()
+    invalidate_cache()
 
     return {
         "linhas": rows_read,
@@ -697,8 +795,8 @@ def df_from(rows, columns=None):
 
 
 def load_orders():
-    orders = fetch_all(DB, "orders", "id,order_number,expedition_start,created_at", order="id", desc=True)
-    invoices = fetch_all(DB, "invoices", "nf_number,order_id")
+    orders = get_rows("orders", "id,order_number,expedition_start,created_at", order="id", desc=True)
+    invoices = get_rows("invoices", "nf_number,order_id")
     count_map = {}
     for inv in invoices:
         oid = inv.get("order_id")
@@ -710,13 +808,13 @@ def load_orders():
 
 
 def load_unlinked_invoices():
-    invoices = fetch_all(DB, "invoices", "nf_number,order_id")
+    invoices = get_rows("invoices", "nf_number,order_id")
     unlinked = [i for i in invoices if i.get("order_id") is None]
     if not unlinked:
         return pd.DataFrame(columns=["nf_number", "destinatario", "cidade_destinatario", "uf_destinatario", "ultima_ocorrencia", "data_ultima_ocorrencia", "cte", "minuta"])
 
     nf_set = {i["nf_number"] for i in unlinked}
-    tracking = fetch_all(DB, "tracking_current", "nf_number,destinatario,cidade_destinatario,uf_destinatario,ultima_ocorrencia,data_ultima_ocorrencia,cte,minuta,occurrence_ts")
+    tracking = get_rows("tracking_current", "nf_number,destinatario,cidade_destinatario,uf_destinatario,ultima_ocorrencia,data_ultima_ocorrencia,cte,minuta,occurrence_ts")
     track_map = {t["nf_number"]: t for t in tracking if t.get("nf_number") in nf_set}
     rows = []
     for inv in unlinked:
@@ -725,10 +823,28 @@ def load_unlinked_invoices():
     return pd.DataFrame(rows).sort_values(by=["occurrence_ts", "nf_number"], ascending=[False, True], na_position="last")
 
 
+def today_local():
+    return datetime.now(APP_TZ).date()
+
+
+def br_dates(date_col, text_col):
+    """Usa a coluna de data do banco quando existir; senão interpreta o texto dd/mm/aaaa."""
+    from_text = pd.to_datetime(text_col, dayfirst=True, errors="coerce")
+    if date_col is None:
+        return from_text
+    from_db = pd.to_datetime(date_col, errors="coerce")
+    return from_db.fillna(from_text)
+
+
 def load_dashboard():
-    orders = fetch_all(DB, "orders", "id,order_number,expedition_start", order="id", desc=True)
-    invoices = fetch_all(DB, "invoices", "nf_number,order_id")
-    tracking = fetch_all(DB, "tracking_current", "nf_number,data_frete,tipo_frete,cte,minuta,destinatario,cidade_destinatario,uf_destinatario,prazo_entrega,ultima_ocorrencia,data_ultima_ocorrencia,occurrence_ts")
+    orders = get_rows("orders", "id,order_number,expedition_start", order="id", desc=True)
+    invoices = get_rows("invoices", "nf_number,order_id")
+    track_cols = "nf_number,data_frete,tipo_frete,cte,minuta,destinatario,cidade_destinatario,uf_destinatario,prazo_entrega,ultima_ocorrencia,data_ultima_ocorrencia,occurrence_ts"
+    try:
+        # Colunas de data reais (migração V5); sem elas, as datas são lidas do texto.
+        tracking = get_rows("tracking_current", track_cols + ",data_frete_dt,prazo_entrega_dt")
+    except Exception:
+        tracking = get_rows("tracking_current", track_cols)
 
     inv_by_order = {}
     for inv in invoices:
@@ -759,6 +875,8 @@ def load_dashboard():
                 "ultima_ocorrencia": t.get("ultima_ocorrencia"),
                 "data_ultima_ocorrencia": t.get("data_ultima_ocorrencia"),
                 "occurrence_ts": t.get("occurrence_ts"),
+                "data_frete_dt": t.get("data_frete_dt"),
+                "prazo_entrega_dt": t.get("prazo_entrega_dt"),
             })
 
     df = pd.DataFrame(rows)
@@ -767,8 +885,8 @@ def load_dashboard():
 
     df["status"] = df["ultima_ocorrencia"].apply(classify_status)
     start = pd.to_datetime(df["inicio_expedicao"], errors="coerce")
-    data_frete = pd.to_datetime(df["data_frete"], dayfirst=True, errors="coerce")
-    today = pd.Timestamp(date.today())
+    data_frete = br_dates(df["data_frete_dt"], df["data_frete"])
+    today = pd.Timestamp(today_local())
     end_date = data_frete.fillna(today)
     df["dias_em_expedicao"] = (end_date.dt.normalize() - start.dt.normalize()).dt.days
     df["dias_em_expedicao"] = df["dias_em_expedicao"].clip(lower=0)
@@ -776,7 +894,10 @@ def load_dashboard():
         lambda x: "Finalizada na Data Frete" if pd.notna(x) else "Contando até hoje"
     )
 
-    prazo = pd.to_datetime(df["prazo_entrega"], dayfirst=True, errors="coerce")
+    prazo = br_dates(df["prazo_entrega_dt"], df["prazo_entrega"])
+    df["data_frete_data"] = data_frete.dt.date
+    occ = pd.to_datetime(df["occurrence_ts"], errors="coerce", utc=True)
+    df["data_ocorrencia_local"] = occ.dt.tz_convert(APP_TZ).dt.date
     df["prazo_atrasado"] = (
         prazo.notna()
         & (prazo.dt.normalize() < today)
@@ -809,9 +930,9 @@ def load_history(nf):
 
 
 def load_linked():
-    orders = fetch_all(DB, "orders", "id,order_number")
-    invoices = fetch_all(DB, "invoices", "nf_number,order_id")
-    tracking = fetch_all(DB, "tracking_current", "nf_number,destinatario,ultima_ocorrencia")
+    orders = get_rows("orders", "id,order_number")
+    invoices = get_rows("invoices", "nf_number,order_id")
+    tracking = get_rows("tracking_current", "nf_number,destinatario,ultima_ocorrencia")
     order_map = {o["id"]: o["order_number"] for o in orders}
     track_map = {t["nf_number"]: t for t in tracking}
     rows = []
@@ -831,9 +952,9 @@ def load_linked():
 
 def load_link_table():
     """Todas as NFs com o pedido atual (se houver) e o último rastreio."""
-    orders = fetch_all(DB, "orders", "id,order_number")
-    invoices = fetch_all(DB, "invoices", "nf_number,order_id")
-    tracking = fetch_all(DB, "tracking_current", "nf_number,destinatario,cidade_destinatario,uf_destinatario,ultima_ocorrencia,data_ultima_ocorrencia")
+    orders = get_rows("orders", "id,order_number")
+    invoices = get_rows("invoices", "nf_number,order_id")
+    tracking = get_rows("tracking_current", "nf_number,destinatario,cidade_destinatario,uf_destinatario,ultima_ocorrencia,data_ultima_ocorrencia")
     order_map = {o["id"]: str(o["order_number"]) for o in orders}
     track_map = {t["nf_number"]: t for t in tracking}
     rows = []
@@ -858,6 +979,7 @@ def set_invoices_order(nfs, order_id):
     for part in chunks(nfs, 200):
         if part:
             DB.table("invoices").update({"order_id": order_id}).in_("nf_number", part).execute()
+    invalidate_cache()
 
 
 SEM_PEDIDO = "— sem pedido —"
@@ -870,7 +992,7 @@ def page_painel():
     page_header("Painel", "Pedidos, notas fiscais e indicadores de rastreio")
     df = load_dashboard()
     orders = load_orders()
-    invoices_all = fetch_all(DB, "invoices", "nf_number,order_id")
+    invoices_all = get_rows("invoices", "nf_number,order_id")
     total_orders = len(orders)
     total_nfs = len(invoices_all)
     linked_nfs = sum(1 for i in invoices_all if i.get("order_id") is not None)
@@ -889,6 +1011,26 @@ def page_painel():
         st.info("Nenhum pedido cadastrado.")
         return
 
+    # Alertas: pedidos sem Data Frete há muitos dias
+    alert_days = st.session_state.get("alert_days", 5)
+    waiting = df[df["data_frete_data"].isna()].copy()
+    waiting = (
+        waiting.groupby(["pedido", "inicio_expedicao"], as_index=False)
+        .agg(dias=("dias_em_expedicao", "max"), nfs=("nota_fiscal", lambda x: int(x.notna().sum())))
+    )
+    waiting = waiting[waiting["dias"] > alert_days].sort_values("dias", ascending=False)
+    with st.expander(f"⚠️ {len(waiting)} pedido(s) sem Data Frete há mais de {alert_days} dia(s)", expanded=False):
+        st.number_input("Alertar pedidos sem Data Frete há mais de (dias)", min_value=0, max_value=365,
+                        value=5, step=1, key="alert_days")
+        if waiting.empty:
+            st.caption("Nenhum pedido nessa situação.")
+        else:
+            w = waiting.rename(columns={"pedido": "Pedido", "inicio_expedicao": "Início expedição",
+                                        "dias": "Dias aguardando", "nfs": "Qtd. NFs"})
+            w["Início expedição"] = pd.to_datetime(w["Início expedição"], errors="coerce").dt.date
+            st.dataframe(w, hide_index=True, use_container_width=True,
+                         column_config={"Início expedição": st.column_config.DateColumn(format="DD/MM/YYYY")})
+
     st.subheader("Acompanhamento")
     f1, f2, f3 = st.columns([2, 2, 1])
     search = f1.text_input("Buscar pedido, NF ou destinatário")
@@ -896,6 +1038,13 @@ def page_painel():
     status_filter = f2.multiselect("Status", status_options)
     f3.write("")
     only_late = f3.checkbox("Somente prazo vencido")
+
+    g1, g2 = st.columns([2, 2])
+    starts = pd.to_datetime(df["inicio_expedicao"], errors="coerce")
+    min_d = starts.min().date() if starts.notna().any() else today_local()
+    period = g1.date_input("Período de início da expedição", value=(min_d, today_local()), format="DD/MM/YYYY")
+    uf_options = sorted(x for x in df["uf_destinatario"].dropna().astype(str).unique() if x)
+    uf_filter = g2.multiselect("UF de destino", uf_options)
 
     view = df.copy()
     if search:
@@ -909,6 +1058,35 @@ def page_painel():
         view = view[view["status"].isin(status_filter)]
     if only_late:
         view = view[view["prazo_atrasado"]]
+    if isinstance(period, (tuple, list)) and len(period) == 2:
+        vstart = pd.to_datetime(view["inicio_expedicao"], errors="coerce").dt.date
+        view = view[(vstart >= period[0]) & (vstart <= period[1])]
+    if uf_filter:
+        view = view[view["uf_destinatario"].isin(uf_filter)]
+
+    # Gráficos (respeitam os filtros)
+    ch1, ch2 = st.columns(2)
+    with ch1:
+        st.markdown("##### Entregas por dia · últimos 30 dias")
+        cutoff = today_local() - timedelta(days=29)
+        delivered = view[(view["status"] == "Entregue") & view["data_ocorrencia_local"].notna()]
+        delivered = delivered[delivered["data_ocorrencia_local"] >= cutoff]
+        days = pd.DataFrame({"Dia": pd.date_range(cutoff, today_local(), freq="D")})
+        per_day = delivered.groupby("data_ocorrencia_local")["nota_fiscal"].nunique()
+        per_day.index = pd.to_datetime(per_day.index)
+        days["NFs entregues"] = days["Dia"].map(per_day).fillna(0).astype(int)
+        st.bar_chart(days, x="Dia", y="NFs entregues", color=GREE_BLUE, height=260)
+    with ch2:
+        st.markdown("##### NFs por status")
+        by_status = (
+            view[view["nota_fiscal"].notna()].groupby("status")["nota_fiscal"].nunique()
+            .rename("NFs").reset_index().rename(columns={"status": "Status"})
+            .sort_values("NFs", ascending=False)
+        )
+        if by_status.empty:
+            st.caption("Sem NFs nos filtros selecionados.")
+        else:
+            st.bar_chart(by_status, x="Status", y="NFs", color=GREE_BLUE, height=260)
 
     display = view[[
         "pedido", "inicio_expedicao", "data_frete", "dias_em_expedicao", "contagem_dias_status",
@@ -947,7 +1125,7 @@ def page_painel():
     st.download_button(
         "⬇️ Exportar painel em CSV",
         data=display.to_csv(index=False, sep=";", encoding="utf-8-sig"),
-        file_name=f"painel_rastreio_{date.today().isoformat()}.csv",
+        file_name=f"painel_rastreio_{today_local().isoformat()}.csv",
         mime="text/csv",
     )
 
@@ -1021,7 +1199,7 @@ def page_kanban():
 
 def page_historico():
     page_header("Histórico", "Linha do tempo de rastreio por nota fiscal")
-    invoices = fetch_all(DB, "invoices", "nf_number", order="nf_number")
+    invoices = get_rows("invoices", "nf_number", order="nf_number")
     all_nfs = [r["nf_number"] for r in invoices]
     if not all_nfs:
         st.info("Importe um CSV para consultar o histórico.")
@@ -1040,7 +1218,7 @@ def page_novo_pedido():
     with st.form("new_order", clear_on_submit=True, border=True):
         c1, c2 = st.columns(2)
         order_number = c1.text_input("Número do pedido *", placeholder="Ex.: PV123456")
-        expedition_start = c2.date_input("Data de início da expedição *", value=date.today(), format="DD/MM/YYYY")
+        expedition_start = c2.date_input("Data de início da expedição *", value=today_local(), format="DD/MM/YYYY")
         submitted = st.form_submit_button("Cadastrar pedido", type="primary")
     if submitted:
         order_number = order_number.strip()
@@ -1053,6 +1231,7 @@ def page_novo_pedido():
                     "expedition_start": expedition_start.isoformat(),
                     "created_by": CURRENT_USER.get("id"),
                 }).execute()
+                invalidate_cache()
                 audit("ORDER_CREATED", f"Pedido {order_number}; início {expedition_start.isoformat()}.")
                 st.success(f"Pedido {order_number} cadastrado com sucesso.")
             except Exception as exc:
@@ -1223,7 +1402,7 @@ def _tab_editar_pedido(orders):
         start_dt = pd.to_datetime(row["expedition_start"], errors="coerce")
         new_start = c2.date_input(
             "Início da expedição",
-            value=start_dt.date() if pd.notna(start_dt) else date.today(),
+            value=start_dt.date() if pd.notna(start_dt) else today_local(),
             format="DD/MM/YYYY",
         )
         save = st.form_submit_button("Salvar dados do pedido", type="primary")
@@ -1237,6 +1416,7 @@ def _tab_editar_pedido(orders):
                     "order_number": new_number,
                     "expedition_start": new_start.isoformat(),
                 }).eq("id", oid).execute()
+                invalidate_cache()
                 audit("ORDER_UPDATED", f"Pedido {current_number} → {new_number}; início {new_start.isoformat()}.")
                 flash("Pedido atualizado.")
                 st.rerun()
@@ -1298,6 +1478,7 @@ def _tab_editar_pedido(orders):
             if st.button("Excluir pedido", disabled=not confirm, key=f"ep_del_{oid}"):
                 try:
                     DB.table("orders").delete().eq("id", oid).execute()
+                    invalidate_cache()
                     audit("ORDER_DELETED", f"Pedido {current_number} excluído; NFs liberadas: {len(linked)}.")
                     st.session_state.pop("ep_order", None)
                     flash(f"Pedido {current_number} excluído.")
@@ -1306,8 +1487,15 @@ def _tab_editar_pedido(orders):
                     st.error(f"Não foi possível excluir: {exc}")
 
 
+def require_link_permission():
+    if not can_edit_links():
+        page_header("Editar vínculos", "Mova, remova ou corrija vínculos entre pedidos e notas fiscais")
+        st.error("Seu usuário não tem permissão para editar vínculos. Peça a um administrador para liberar o acesso.")
+        st.stop()
+
+
 def page_editar_vinculos():
-    require_role("admin", "operator")
+    require_link_permission()
     page_header("Editar vínculos", "Mova, remova ou corrija vínculos entre pedidos e notas fiscais")
     orders = load_orders()
     tab_nf, tab_pedido = st.tabs(["✏️ Editar por nota fiscal", "📦 Editar por pedido"])
@@ -1317,11 +1505,30 @@ def page_editar_vinculos():
         _tab_editar_pedido(orders)
 
 
+def to_local_str(value):
+    ts = pd.to_datetime(value, errors="coerce", utc=True)
+    if pd.isna(ts):
+        return value
+    return ts.tz_convert(APP_TZ).strftime("%d/%m/%Y %H:%M")
+
+
 def page_importar():
     require_role("admin", "operator")
     page_header("Importar rastreio", "Importação diária da planilha da transportadora")
     st.write("Reimporte o arquivo completo diariamente. O histórico não é duplicado e os vínculos de NF são preservados.")
     uploaded = st.file_uploader("Selecione o CSV exportado pela transportadora", type=["csv"])
+
+    result = st.session_state.pop("_import_result", None)
+    if result:
+        st.success(f"Importação de **{result['arquivo']}** concluída.")
+        kpi_cards([
+            ("Linhas lidas", result["linhas"]),
+            ("NFs lidas", result["nfs_lidas"]),
+            ("Novas NFs", result["novas_nfs"]),
+            ("Novos históricos", result["novos_registros_historico"]),
+            ("Rastreios atualizados", result["rastreamentos_atualizados"]),
+        ])
+
     if uploaded is not None:
         try:
             preview_df, enc, sep = read_tracking_csv(uploaded)
@@ -1329,36 +1536,53 @@ def page_importar():
             if missing:
                 st.error("O arquivo não contém as colunas esperadas: " + ", ".join(sorted(missing)))
             else:
-                counts = preview_df["Notas Fiscais"].apply(split_nfs).apply(len)
+                with st.spinner("Comparando com o banco..."):
+                    prev = preview_import(preview_df, uploaded.name)
+                st.subheader("Prévia da importação")
+                st.caption(f"Formato reconhecido: codificação {enc}, separador {repr(sep)} · nada foi gravado ainda.")
+                if prev["same_name"]:
+                    last = to_local_str(prev["same_name"][0].get("imported_at"))
+                    st.warning(f"Um arquivo com o mesmo nome já foi importado ({len(prev['same_name'])}x, última vez em {last}). "
+                               "Reimportar é seguro (o histórico não duplica), mas confira se é o arquivo certo.")
                 kpi_cards([
                     ("Linhas no arquivo", len(preview_df)),
-                    ("NFs encontradas", int(counts.sum())),
-                    ("Linhas com várias NFs", int((counts > 1).sum())),
+                    ("NFs no arquivo", prev["nfs"]),
+                    ("NFs novas", len(prev["new_nfs"]), STATUS_COLORS["Preparação"]),
+                    ("NFs com nova ocorrência", len(prev["changes"])),
+                    ("Passaram a Entregue", prev["delivered"], STATUS_COLORS["Entregue"]),
+                    ("Passaram a Atenção", prev["attention"], STATUS_COLORS["Atenção"]),
                 ])
-                st.caption(f"Formato reconhecido: codificação {enc}, separador {repr(sep)}")
-                cols = [c for c in ["Data Frete", "Notas Fiscais", "Destinatário", "Prazo Entrega", "Última ocorrência", "Data última ocorrência"] if c in preview_df.columns]
-                st.dataframe(preview_df[cols].head(30), use_container_width=True, hide_index=True)
-                if st.button("Importar e atualizar rastreios", type="primary"):
+                t1, t2, t3 = st.tabs(["Mudanças de ocorrência", "NFs novas", "Conteúdo do arquivo"])
+                with t1:
+                    if prev["changes"].empty:
+                        st.caption("Nenhuma NF existente muda de ocorrência com este arquivo.")
+                    else:
+                        st.dataframe(prev["changes"], hide_index=True, use_container_width=True)
+                with t2:
+                    if not prev["new_nfs"]:
+                        st.caption("Nenhuma NF nova.")
+                    else:
+                        st.dataframe(pd.DataFrame({"NF": prev["new_nfs"]}), hide_index=True, use_container_width=True)
+                with t3:
+                    cols = [c for c in ["Data Frete", "Notas Fiscais", "Destinatário", "Prazo Entrega", "Última ocorrência", "Data última ocorrência"] if c in preview_df.columns]
+                    st.dataframe(preview_df[cols].head(50), use_container_width=True, hide_index=True)
+
+                if st.button("✅ Confirmar importação", type="primary"):
                     with st.spinner("Atualizando Supabase..."):
-                        result = import_csv(preview_df, uploaded.name)
-                    audit("TRACKING_IMPORTED", f"Arquivo {uploaded.name}; {result['linhas']} linhas; {result['nfs_lidas']} NFs.")
-                    st.success("Importação concluída.")
-                    kpi_cards([
-                        ("Linhas lidas", result["linhas"]),
-                        ("NFs lidas", result["nfs_lidas"]),
-                        ("Novas NFs", result["novas_nfs"]),
-                        ("Novos históricos", result["novos_registros_historico"]),
-                        ("Rastreios atualizados", result["rastreamentos_atualizados"]),
-                    ])
+                        res = import_csv(preview_df, uploaded.name)
+                    audit("TRACKING_IMPORTED", f"Arquivo {uploaded.name}; {res['linhas']} linhas; {res['nfs_lidas']} NFs.")
+                    st.session_state["_import_result"] = {**res, "arquivo": uploaded.name}
+                    st.rerun()
         except Exception as exc:
             st.error(f"Erro ao importar: {exc}")
 
     st.subheader("Últimas importações")
-    imports_rows = fetch_all(DB, "imports", "filename,imported_at,rows_read,nf_mentions,new_history_records", order="id", desc=True)
+    imports_rows = get_rows("imports", "filename,imported_at,rows_read,nf_mentions,new_history_records", order="id", desc=True)
     imports_df = df_from(imports_rows[:20])
     if imports_df.empty:
         st.caption("Nenhuma importação realizada.")
     else:
+        imports_df["imported_at"] = imports_df["imported_at"].apply(to_local_str)
         st.dataframe(imports_df.rename(columns={
             "filename": "Arquivo", "imported_at": "Importado em", "rows_read": "Linhas",
             "nf_mentions": "NFs lidas", "new_history_records": "Novos históricos",
@@ -1404,6 +1628,8 @@ def page_usuarios():
                 new_email = st.text_input("E-mail")
                 new_password = st.text_input("Senha inicial", type="password")
                 new_role_label = st.selectbox("Perfil", ["Operador", "Consulta", "Administrador"])
+                new_can_edit = st.checkbox("Pode editar vínculos entre pedidos e NFs",
+                                           help="Administradores sempre podem editar.")
                 create_btn = st.form_submit_button("Criar usuário", type="primary")
             if create_btn:
                 role_map = {"Administrador": "admin", "Operador": "operator", "Consulta": "viewer"}
@@ -1435,28 +1661,89 @@ def page_usuarios():
                             "role": role_map[new_role_label],
                             "is_active": True,
                         }).eq("id", str(created.id)).execute()
+                        if new_can_edit:
+                            try:
+                                service_client().table("profiles").update({"can_edit_links": True}).eq("id", str(created.id)).execute()
+                            except Exception:
+                                st.warning("Usuário criado, mas a permissão de vínculos exige a migração V5 no banco.")
                         audit("USER_CREATED", f"Usuário {new_username.strip()} criado como {role_map[new_role_label]}.")
                         flash("Usuário criado.")
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Não foi possível criar o usuário: {exc}")
 
-        users_rows = fetch_all(DB, "profiles", "id,username,email,full_name,role,is_active,created_at,last_login", order="full_name")
+        has_perm_col = True
+        try:
+            users_rows = fetch_all(DB, "profiles", PROFILE_COLS + ",can_edit_links", order="full_name")
+        except Exception:
+            has_perm_col = False
+            users_rows = fetch_all(DB, "profiles", PROFILE_COLS, order="full_name")
         users_df = df_from(users_rows)
+        if not users_df.empty and "can_edit_links" not in users_df.columns:
+            users_df["can_edit_links"] = False
         if not users_df.empty:
             users_view = users_df.copy()
             users_view["role"] = users_view["role"].map(ROLE_LABELS)
             users_view["is_active"] = users_view["is_active"].map({True: "Ativo", False: "Inativo"})
+            users_view["can_edit_links"] = [
+                True if r == "admin" else bool(v) for r, v in zip(users_df["role"], users_df["can_edit_links"])
+            ]
+            for col in ["created_at", "last_login"]:
+                users_view[col] = users_view[col].apply(to_local_str)
             st.dataframe(users_view.rename(columns={
                 "username": "Usuário", "email": "E-mail", "full_name": "Nome", "role": "Perfil",
                 "is_active": "Status", "created_at": "Criado em", "last_login": "Último login",
+                "can_edit_links": "Edita vínculos",
             }).drop(columns=["id"]), use_container_width=True, hide_index=True)
+
+            st.markdown("##### Permissão para editar vínculos")
+            if not has_perm_col:
+                st.warning("Para liberar essa permissão, execute antes o arquivo `migrations/v5_permissoes_e_correcoes.sql` "
+                           "no SQL Editor do Supabase.")
+            else:
+                st.caption("Marque quem pode mover, remover ou corrigir vínculos entre pedidos e NFs. "
+                           "Administradores sempre podem.")
+                perm = users_df[users_df["role"] != "admin"][["id", "full_name", "username", "role", "can_edit_links"]].copy()
+                perm["can_edit_links"] = perm["can_edit_links"].fillna(False).astype(bool)
+                perm["role"] = perm["role"].map(ROLE_LABELS)
+                if perm.empty:
+                    st.caption("Não há usuários além de administradores.")
+                else:
+                    pver = st.session_state.get("perm_version", 0)
+                    edited_perm = st.data_editor(
+                        perm.rename(columns={"full_name": "Nome", "username": "Usuário", "role": "Perfil",
+                                             "can_edit_links": "Pode editar vínculos"}),
+                        key=f"perm_editor_{pver}",
+                        hide_index=True,
+                        use_container_width=True,
+                        disabled=["id", "Nome", "Usuário", "Perfil"],
+                        column_config={"id": None, "Pode editar vínculos": st.column_config.CheckboxColumn()},
+                    )
+                    changed = edited_perm[edited_perm["Pode editar vínculos"].values != perm["can_edit_links"].values]
+                    if st.button(f"Salvar permissões ({len(changed)} alteração(ões))", type="primary",
+                                 disabled=changed.empty):
+                        try:
+                            for _, r in changed.iterrows():
+                                service_client().table("profiles").update(
+                                    {"can_edit_links": bool(r["Pode editar vínculos"])}
+                                ).eq("id", str(r["id"])).execute()
+                            audit("LINK_PERMISSION_UPDATED", "; ".join(
+                                f"{r['Usuário']}: {'liberado' if r['Pode editar vínculos'] else 'removido'}"
+                                for _, r in changed.iterrows()
+                            ))
+                            st.session_state["perm_version"] = pver + 1
+                            flash("Permissões atualizadas.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Não foi possível salvar as permissões: {exc}")
+
+            st.markdown("##### Gerenciar usuário")
 
             options = {
                 f"{r['full_name']} (@{r['username']}) — {ROLE_LABELS[r['role']]} — {'Ativo' if r['is_active'] else 'Inativo'}": r["id"]
                 for _, r in users_df.iterrows()
             }
-            selected_label = st.selectbox("Gerenciar usuário", list(options.keys()))
+            selected_label = st.selectbox("Usuário", list(options.keys()))
             selected_id = options[selected_label]
             selected_row = users_df.loc[users_df["id"] == selected_id].iloc[0]
             c1, c2 = st.columns(2)
@@ -1464,10 +1751,10 @@ def page_usuarios():
                 "Perfil do usuário",
                 ["Administrador", "Operador", "Consulta"],
                 index=["admin", "operator", "viewer"].index(selected_row["role"]),
-                key="manage_role",
+                key=f"manage_role_{selected_id}",
             )
-            active = c2.checkbox("Usuário ativo", value=bool(selected_row["is_active"]), key="manage_active")
-            new_pwd = st.text_input("Nova senha (deixe vazio para manter)", type="password", key="manage_password")
+            active = c2.checkbox("Usuário ativo", value=bool(selected_row["is_active"]), key=f"manage_active_{selected_id}")
+            new_pwd = st.text_input("Nova senha (deixe vazio para manter)", type="password", key=f"manage_password_{selected_id}")
             if st.button("Salvar usuário", type="primary"):
                 if str(selected_id) == str(CURRENT_USER["id"]) and not active:
                     st.error("Você não pode desativar o usuário com o qual está conectado.")
@@ -1494,6 +1781,7 @@ def page_usuarios():
         if audit_df.empty:
             st.caption("Nenhum evento de auditoria.")
         else:
+            audit_df["created_at"] = audit_df["created_at"].apply(to_local_str)
             st.dataframe(audit_df.rename(columns={
                 "created_at": "Data/hora", "username": "Usuário", "action": "Ação", "details": "Detalhes"
             }), use_container_width=True, hide_index=True)
@@ -1513,13 +1801,18 @@ sections = {
         st.Page(page_historico, title="Histórico", icon=":material/history:", url_path="historico"),
     ],
 }
+operacao = []
 if role in ("admin", "operator"):
-    sections["Operação"] = [
+    operacao += [
         st.Page(page_novo_pedido, title="Novo pedido", icon=":material/add_box:", url_path="novo-pedido"),
         st.Page(page_vincular, title="Vincular NFs", icon=":material/link:", url_path="vincular"),
-        st.Page(page_editar_vinculos, title="Editar vínculos", icon=":material/edit_note:", url_path="editar-vinculos"),
-        st.Page(page_importar, title="Importar rastreio", icon=":material/upload_file:", url_path="importar"),
     ]
+if can_edit_links():
+    operacao.append(st.Page(page_editar_vinculos, title="Editar vínculos", icon=":material/edit_note:", url_path="editar-vinculos"))
+if role in ("admin", "operator"):
+    operacao.append(st.Page(page_importar, title="Importar rastreio", icon=":material/upload_file:", url_path="importar"))
+if operacao:
+    sections["Operação"] = operacao
 conta = [st.Page(page_minha_senha, title="Minha senha", icon=":material/key:", url_path="minha-senha")]
 if role == "admin":
     conta.append(st.Page(page_usuarios, title="Administração", icon=":material/admin_panel_settings:", url_path="administracao"))
@@ -1536,6 +1829,7 @@ with st.sidebar:
     )
     b1, b2 = st.columns(2)
     if b1.button("Atualizar", icon=":material/refresh:", use_container_width=True):
+        invalidate_cache()
         st.rerun()
     if b2.button("Sair", icon=":material/logout:", use_container_width=True):
         audit("LOGOUT", "Logout realizado.")

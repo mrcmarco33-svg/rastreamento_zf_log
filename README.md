@@ -2,6 +2,19 @@
 
 Esta versão substitui o SQLite por **Supabase PostgreSQL** e o login local por **Supabase Auth**.
 
+## Atualização V5.1 — permissões e melhorias
+
+**Antes de usar, execute `migrations/v5_permissoes_e_correcoes.sql` no SQL Editor do Supabase** (uma vez; pode ser reexecutado sem problemas). Ele:
+
+- cria a permissão **Pode editar vínculos** por usuário (liberada em *Administração*). Administradores sempre podem. Operadores continuam vinculando NFs livres, mas mover/desvincular NFs já vinculadas e corrigir pedidos exige a permissão — a regra vale também no banco;
+- cria colunas de data reais (`data_frete_dt`, `prazo_entrega_dt`, `emissao_cte_dt`);
+- unifica NFs importadas no formato do Excel (`="37095"`) com a NF correta;
+- corrige o fuso horário das ocorrências já gravadas.
+
+Outras novidades: prévia da importação (NFs novas, mudanças de status e aviso de arquivo repetido), filtros por período e UF, gráficos de entregas por dia e NFs por status, alerta de pedidos sem Data Frete, cache de 2 minutos nas consultas e correção da barra superior cobrindo o cabeçalho.
+
+O fuso das datas da transportadora pode ser ajustado em `APP_TIMEZONE` nos Secrets (padrão `America/Manaus`).
+
 ## Novidades da interface (V5)
 
 - Visual novo com a identidade **Gree**: logo na barra lateral e no cabeçalho, menu em seções (Consulta, Operação, Conta) e cards de indicadores.
