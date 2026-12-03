@@ -343,7 +343,7 @@ def utc_now_iso():
 
 # Tabelas operacionais lidas por todos os perfis ativos (mesmo resultado sob RLS).
 # Ficam em cache por 2 minutos e o cache é limpo após qualquer gravação.
-CACHEABLE_TABLES = {"orders", "invoices", "tracking_current", "imports"}
+CACHEABLE_TABLES = {"orders", "invoices", "tracking_current", "imports", "ignored_invoices"}
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -393,28 +393,34 @@ def lookup_email(login_value):
 PROFILE_COLS = "id,username,email,full_name,role,is_active,created_at,last_login"
 
 
+PERMISSIONS = {
+    "can_edit_links": "Editar vínculos",
+    "can_edit_freight": "Alterar data de frete",
+    "can_delete_records": "Excluir registros",
+}
+
+
+def select_profiles(client, user_id=None, order=None):
+    """Lê perfis com as colunas de permissão existentes no banco (tolerante a migrações pendentes).
+    Devolve (linhas, lista de colunas de permissão disponíveis)."""
+    for extra in (list(PERMISSIONS), ["can_edit_links"], []):
+        cols = PROFILE_COLS + "".join("," + c for c in extra)
+        try:
+            if user_id is not None:
+                res = client.table("profiles").select(cols).eq("id", user_id).limit(1).execute()
+                return res.data or [], extra
+            return fetch_all(client, "profiles", cols, order=order), extra
+        except Exception:
+            continue
+    return [], []
+
+
 def load_profile(user_id, client=None):
     client = client or authenticated_client()
     if client is None:
         return None
-    try:
-        response = (
-            client.table("profiles")
-            .select(PROFILE_COLS + ",can_edit_links")
-            .eq("id", user_id)
-            .limit(1)
-            .execute()
-        )
-    except Exception:
-        # Banco ainda sem a migração V5 (coluna can_edit_links).
-        response = (
-            client.table("profiles")
-            .select(PROFILE_COLS)
-            .eq("id", user_id)
-            .limit(1)
-            .execute()
-        )
-    return response.data[0] if response.data else None
+    rows, _ = select_profiles(client, user_id=user_id)
+    return rows[0] if rows else None
 
 
 def audit(action, details="", username=None):
@@ -468,9 +474,14 @@ def require_role(*roles):
         st.stop()
 
 
-def can_edit_links(user=None):
+def user_can(permission, user=None):
+    """Administrador pode tudo; os demais dependem da permissão marcada em Administração."""
     user = user or st.session_state.get("auth_user") or {}
-    return user.get("role") == "admin" or bool(user.get("can_edit_links"))
+    return user.get("role") == "admin" or bool(user.get(permission))
+
+
+def can_edit_links(user=None):
+    return user_can("can_edit_links", user)
 
 
 DB = ensure_logged_in()
@@ -614,6 +625,11 @@ def build_import_data(frame, filename, now=None):
     if missing:
         raise ValueError("Colunas obrigatórias ausentes: " + ", ".join(sorted(missing)))
     now = now or utc_now_iso()
+    try:
+        ignored = {r["nf_number"] for r in get_rows("ignored_invoices", "nf_number")}
+    except Exception:
+        ignored = set()  # banco sem a migração V6
+    skipped = set()
     nf_mentions = 0
     invoice_numbers = []
     history_by_hash = {}
@@ -621,6 +637,9 @@ def build_import_data(frame, filename, now=None):
 
     for _, row in frame.iterrows():
         for nf in split_nfs(row.get("Notas Fiscais", "")):
+            if nf in ignored:
+                skipped.add(nf)
+                continue
             nf_mentions += 1
             invoice_numbers.append(nf)
             p = tracking_payload(nf, row, filename)
@@ -639,6 +658,7 @@ def build_import_data(frame, filename, now=None):
         "unique_nfs": sorted(set(invoice_numbers)),
         "history_by_hash": history_by_hash,
         "newest_from_file": newest_from_file,
+        "skipped": sorted(skipped),
     }
 
 
@@ -679,6 +699,7 @@ def preview_import(frame, filename):
         "delivered": delivered,
         "attention": attention,
         "same_name": same_name,
+        "skipped": data["skipped"],
     }
 
 
@@ -840,11 +861,14 @@ def load_dashboard():
     orders = get_rows("orders", "id,order_number,expedition_start", order="id", desc=True)
     invoices = get_rows("invoices", "nf_number,order_id")
     track_cols = "nf_number,data_frete,tipo_frete,cte,minuta,destinatario,cidade_destinatario,uf_destinatario,prazo_entrega,ultima_ocorrencia,data_ultima_ocorrencia,occurrence_ts"
-    try:
-        # Colunas de data reais (migração V5); sem elas, as datas são lidas do texto.
-        tracking = get_rows("tracking_current", track_cols + ",data_frete_dt,prazo_entrega_dt")
-    except Exception:
-        tracking = get_rows("tracking_current", track_cols)
+    tracking = []
+    # Colunas extras dependem das migrações V5/V6; sem elas, as datas são lidas do texto.
+    for extra in (",data_frete_dt,prazo_entrega_dt,data_frete_manual", ",data_frete_dt,prazo_entrega_dt", ""):
+        try:
+            tracking = get_rows("tracking_current", track_cols + extra)
+            break
+        except Exception:
+            continue
 
     inv_by_order = {}
     for inv in invoices:
@@ -877,6 +901,7 @@ def load_dashboard():
                 "occurrence_ts": t.get("occurrence_ts"),
                 "data_frete_dt": t.get("data_frete_dt"),
                 "prazo_entrega_dt": t.get("prazo_entrega_dt"),
+                "data_frete_manual": t.get("data_frete_manual"),
             })
 
     df = pd.DataFrame(rows)
@@ -885,7 +910,11 @@ def load_dashboard():
 
     df["status"] = df["ultima_ocorrencia"].apply(classify_status)
     start = pd.to_datetime(df["inicio_expedicao"], errors="coerce")
-    data_frete = br_dates(df["data_frete_dt"], df["data_frete"])
+    manual = pd.to_datetime(df["data_frete_manual"], errors="coerce")
+    df["frete_ajustado"] = manual.notna()
+    data_frete = manual.fillna(br_dates(df["data_frete_dt"], df["data_frete"]))
+    if df["frete_ajustado"].any():
+        df.loc[df["frete_ajustado"], "data_frete"] = manual[df["frete_ajustado"]].dt.strftime("%d/%m/%Y")
     today = pd.Timestamp(today_local())
     end_date = data_frete.fillna(today)
     df["dias_em_expedicao"] = (end_date.dt.normalize() - start.dt.normalize()).dt.days
@@ -1091,7 +1120,7 @@ def page_painel():
     display = view[[
         "pedido", "inicio_expedicao", "data_frete", "dias_em_expedicao", "contagem_dias_status",
         "nota_fiscal", "status", "ultima_ocorrencia", "data_ultima_ocorrencia", "prazo_entrega",
-        "destinatario", "cidade_destinatario", "uf_destinatario", "cte", "minuta", "prazo_atrasado"
+        "destinatario", "cidade_destinatario", "uf_destinatario", "cte", "minuta", "prazo_atrasado", "frete_ajustado"
     ]].rename(columns={
         "pedido": "Pedido",
         "inicio_expedicao": "Início expedição",
@@ -1109,6 +1138,7 @@ def page_painel():
         "cte": "CT-e",
         "minuta": "Minuta",
         "prazo_atrasado": "Prazo vencido",
+        "frete_ajustado": "Frete ajustado",
     })
     display["Início expedição"] = pd.to_datetime(display["Início expedição"], errors="coerce").dt.date
     st.caption(f"{display['Pedido'].nunique()} pedido(s) · {display['NF'].notna().sum()} NF(s) nos filtros selecionados.")
@@ -1120,6 +1150,7 @@ def page_painel():
             "Início expedição": st.column_config.DateColumn(format="DD/MM/YYYY"),
             "Dias até o frete": st.column_config.NumberColumn(format="%d"),
             "Prazo vencido": st.column_config.CheckboxColumn(),
+            "Frete ajustado": st.column_config.CheckboxColumn(help="Data Frete alterada manualmente no app"),
         },
     )
     st.download_button(
@@ -1470,7 +1501,7 @@ def _tab_editar_pedido(orders):
             flash(f"{len(add)} NF(s) adicionada(s) ao pedido {current_number}.")
             st.rerun()
 
-    if CURRENT_USER.get("role") == "admin":
+    if user_can("can_delete_records"):
         with st.expander("🗑️ Excluir pedido"):
             st.write(f"O pedido **{current_number}** será excluído e suas {len(linked)} NF(s) ficarão sem pedido. "
                      "O histórico de rastreio das NFs é mantido.")
@@ -1552,6 +1583,9 @@ def page_importar():
                     ("Passaram a Entregue", prev["delivered"], STATUS_COLORS["Entregue"]),
                     ("Passaram a Atenção", prev["attention"], STATUS_COLORS["Atenção"]),
                 ])
+                if prev["skipped"]:
+                    st.info(f"{len(prev['skipped'])} NF(s) do arquivo estão na lista de NFs excluídas e serão ignoradas: "
+                            + ", ".join(prev["skipped"][:30]) + (" …" if len(prev["skipped"]) > 30 else ""))
                 t1, t2, t3 = st.tabs(["Mudanças de ocorrência", "NFs novas", "Conteúdo do arquivo"])
                 with t1:
                     if prev["changes"].empty:
@@ -1587,6 +1621,326 @@ def page_importar():
             "filename": "Arquivo", "imported_at": "Importado em", "rows_read": "Linhas",
             "nf_mentions": "NFs lidas", "new_history_records": "Novos históricos",
         }), use_container_width=True, hide_index=True)
+
+
+# -----------------------------
+# Data de frete (ajuste manual)
+# -----------------------------
+def load_freight_table():
+    orders = {o["id"]: str(o["order_number"]) for o in get_rows("orders", "id,order_number")}
+    invoices = get_rows("invoices", "nf_number,order_id")
+    tracking = {}
+    for cols in ("nf_number,data_frete,destinatario,ultima_ocorrencia,data_frete_manual",
+                 "nf_number,data_frete,destinatario,ultima_ocorrencia"):
+        try:
+            tracking = {t["nf_number"]: t for t in get_rows("tracking_current", cols)}
+            break
+        except Exception:
+            continue
+    rows = []
+    for inv in invoices:
+        t = tracking.get(inv["nf_number"], {})
+        manual = pd.to_datetime(t.get("data_frete_manual"), errors="coerce")
+        rows.append({
+            "nf_number": str(inv["nf_number"]),
+            "order_id": inv.get("order_id"),
+            "pedido": orders.get(inv.get("order_id"), ""),
+            "destinatario": t.get("destinatario") or "",
+            "data_frete_transp": t.get("data_frete") or "",
+            "data_frete_manual": None if pd.isna(manual) else manual.date(),
+            "ultima_ocorrencia": t.get("ultima_ocorrencia") or "",
+        })
+    return pd.DataFrame(rows, columns=["nf_number", "order_id", "pedido", "destinatario", "data_frete_transp",
+                                       "data_frete_manual", "ultima_ocorrencia"])
+
+
+def set_manual_freight(nfs, new_date):
+    """Grava (ou remove, com None) a Data Frete ajustada. A importação não sobrescreve esse campo."""
+    now = utc_now_iso()
+    payload = [{
+        "nf_number": str(nf),
+        "data_frete_manual": new_date.isoformat() if new_date else None,
+        "data_frete_manual_by": CURRENT_USER.get("id") if new_date else None,
+        "data_frete_manual_at": now if new_date else None,
+    } for nf in nfs]
+    for part in chunks(payload, 200):
+        if part:
+            DB.table("tracking_current").upsert(part, on_conflict="nf_number").execute()
+    invalidate_cache()
+
+
+def page_data_frete():
+    if not user_can("can_edit_freight"):
+        page_header("Data de frete", "Ajuste manual da Data Frete")
+        st.error("Seu usuário não tem permissão para alterar a data de frete. Peça a um administrador.")
+        st.stop()
+    page_header("Data de frete", "Ajuste manual da Data Frete das notas fiscais")
+    base = load_freight_table()
+    if base.empty:
+        st.info("Nenhuma NF cadastrada ainda.")
+        return
+    st.caption("A data ajustada substitui a informada pela transportadora em todo o app (painel, kanban e contagem de dias) "
+               "e **não é sobrescrita** pelas próximas importações. Deixe em branco para voltar a usar a data da transportadora.")
+
+    tab_nf, tab_pedido = st.tabs(["Por nota fiscal", "Por pedido"])
+    with tab_nf:
+        c1, c2 = st.columns([2, 1])
+        search = c1.text_input("Buscar NF, pedido ou destinatário", key="fr_search")
+        mode = c2.radio("Mostrar", ["Todas", "Sem Data Frete", "Ajustadas"], horizontal=True, key="fr_mode")
+        view = base.copy()
+        if mode == "Sem Data Frete":
+            view = view[(view["data_frete_transp"] == "") & view["data_frete_manual"].isna()]
+        elif mode == "Ajustadas":
+            view = view[view["data_frete_manual"].notna()]
+        if search:
+            q = search.strip()
+            view = view[
+                view["nf_number"].str.contains(q, case=False, regex=False)
+                | view["pedido"].str.contains(q, case=False, regex=False)
+                | view["destinatario"].str.contains(q, case=False, regex=False)
+            ]
+        view = view.sort_values(["pedido", "nf_number"]).reset_index(drop=True)
+        if view.empty:
+            st.info("Nenhuma NF encontrada com esses filtros.")
+        else:
+            original = pd.DataFrame({
+                "NF": view["nf_number"],
+                "Pedido": view["pedido"],
+                "Destinatário": view["destinatario"],
+                "Data Frete (transportadora)": view["data_frete_transp"],
+                "Data Frete ajustada": pd.to_datetime(view["data_frete_manual"], errors="coerce"),
+                "Última ocorrência": view["ultima_ocorrencia"],
+            })
+            version = st.session_state.get("fr_version", 0)
+            edited = st.data_editor(
+                original,
+                key=f"fr_editor_{version}_{mode}_{search}",
+                hide_index=True,
+                use_container_width=True,
+                num_rows="fixed",
+                disabled=[c for c in original.columns if c != "Data Frete ajustada"],
+                column_config={"Data Frete ajustada": st.column_config.DateColumn("Data Frete ajustada ✏️", format="DD/MM/YYYY")},
+            )
+            old_vals = pd.to_datetime(original["Data Frete ajustada"], errors="coerce").dt.date
+            new_vals = pd.to_datetime(edited["Data Frete ajustada"], errors="coerce").dt.date
+            changed_idx = [i for i in range(len(original))
+                           if not (pd.isna(old_vals.iloc[i]) and pd.isna(new_vals.iloc[i]))
+                           and old_vals.iloc[i] != new_vals.iloc[i]]
+            if changed_idx:
+                diff = pd.DataFrame({
+                    "NF": original["NF"].iloc[changed_idx].values,
+                    "De": [fmt_date_br(old_vals.iloc[i]) if not pd.isna(old_vals.iloc[i]) else "—" for i in changed_idx],
+                    "Para": [fmt_date_br(new_vals.iloc[i]) if not pd.isna(new_vals.iloc[i]) else "data da transportadora" for i in changed_idx],
+                })
+                st.warning(f"{len(diff)} alteração(ões) pendente(s):")
+                st.dataframe(diff, hide_index=True, use_container_width=True)
+                b1, b2, _ = st.columns([1, 1, 3])
+                if b1.button("💾 Salvar datas", type="primary", use_container_width=True, key="fr_save"):
+                    try:
+                        groups = {}
+                        for i in changed_idx:
+                            d = new_vals.iloc[i]
+                            groups.setdefault(None if pd.isna(d) else d, []).append(original["NF"].iloc[i])
+                        for d, nfs in groups.items():
+                            set_manual_freight(nfs, d)
+                        audit("FREIGHT_DATE_UPDATED", "; ".join(f"NF {r.NF}: {r.De} → {r.Para}" for r in diff.itertuples()))
+                        st.session_state["fr_version"] = version + 1
+                        flash(f"{len(diff)} data(s) de frete atualizada(s).")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Não foi possível salvar: {exc}")
+                if b2.button("Descartar", use_container_width=True, key="fr_discard"):
+                    st.session_state["fr_version"] = version + 1
+                    st.rerun()
+
+    with tab_pedido:
+        orders = load_orders()
+        if orders.empty:
+            st.info("Nenhum pedido cadastrado.")
+        else:
+            labels = {int(r["id"]): f"{r['order_number']} · início {fmt_date_br(r['expedition_start'])} · {r['qtd_nfs']} NF(s)"
+                      for _, r in orders.iterrows()}
+            oid = st.selectbox("Pedido (digite para buscar)", list(labels.keys()), format_func=lambda i: labels[i], key="fr_order")
+            nfs = base[base["order_id"] == oid]
+            if nfs.empty:
+                st.info("Este pedido não tem NFs vinculadas. A Data Frete é registrada por nota fiscal.")
+            else:
+                st.dataframe(pd.DataFrame({
+                    "NF": nfs["nf_number"],
+                    "Data Frete (transportadora)": nfs["data_frete_transp"],
+                    "Data Frete ajustada": [fmt_date_br(d) if d else "—" for d in nfs["data_frete_manual"]],
+                }), hide_index=True, use_container_width=True)
+                c1, c2, c3 = st.columns([2, 1, 1])
+                new_date = c1.date_input("Nova Data Frete para todas as NFs do pedido", value=today_local(),
+                                         format="DD/MM/YYYY", key=f"fr_date_{oid}")
+                c2.write("")
+                c3.write("")
+                pedido = labels[oid].split(" · ")[0]
+                if c2.button("Aplicar", type="primary", use_container_width=True, key=f"fr_apply_{oid}"):
+                    set_manual_freight(nfs["nf_number"].tolist(), new_date)
+                    audit("FREIGHT_DATE_UPDATED", f"Pedido {pedido}: Data Frete {new_date.isoformat()} em {len(nfs)} NF(s).")
+                    flash(f"Data Frete {fmt_date_br(new_date)} aplicada a {len(nfs)} NF(s) do pedido {pedido}.")
+                    st.rerun()
+                if c3.button("Remover ajuste", use_container_width=True, key=f"fr_clear_{oid}",
+                             disabled=nfs["data_frete_manual"].isna().all()):
+                    set_manual_freight(nfs["nf_number"].tolist(), None)
+                    audit("FREIGHT_DATE_CLEARED", f"Pedido {pedido}: ajuste removido de {len(nfs)} NF(s).")
+                    flash(f"Ajuste removido; o pedido {pedido} volta a usar a data da transportadora.")
+                    st.rerun()
+
+
+# -----------------------------
+# Exclusão de registros
+# -----------------------------
+def delete_invoices(nfs, ignore_future):
+    nfs = [str(n) for n in nfs]
+    if ignore_future:
+        payload = [{"nf_number": nf, "deleted_by": CURRENT_USER.get("id")} for nf in nfs]
+        for part in chunks(payload, 200):
+            DB.table("ignored_invoices").upsert(part, on_conflict="nf_number").execute()
+    for part in chunks(nfs, 200):
+        DB.table("invoices").delete().in_("nf_number", part).execute()
+    invalidate_cache()
+
+
+def page_excluir():
+    if not user_can("can_delete_records"):
+        page_header("Excluir registros", "Exclusão de pedidos e notas fiscais")
+        st.error("Seu usuário não tem permissão para excluir registros. Peça a um administrador.")
+        st.stop()
+    page_header("Excluir registros", "Exclusão de pedidos e notas fiscais")
+    st.caption("A exclusão é definitiva e fica registrada na auditoria.")
+    tab_ped, tab_nf, tab_ign = st.tabs(["📦 Pedidos", "🧾 Notas fiscais", "🚫 NFs ignoradas na importação"])
+
+    with tab_ped:
+        orders = load_orders()
+        if orders.empty:
+            st.info("Nenhum pedido cadastrado.")
+        else:
+            search = st.text_input("Buscar pedido", key="del_ord_search")
+            view = orders.copy()
+            if search:
+                view = view[view["order_number"].astype(str).str.contains(search.strip(), case=False, regex=False)]
+            table = pd.DataFrame({
+                "Excluir": False,
+                "id": view["id"].astype(int).values,
+                "Pedido": view["order_number"].astype(str).values,
+                "Início expedição": pd.to_datetime(view["expedition_start"], errors="coerce").dt.date.values,
+                "Qtd. NFs": view["qtd_nfs"].values,
+            })
+            ver = st.session_state.get("del_ord_version", 0)
+            edited = st.data_editor(
+                table, key=f"del_ord_{ver}_{search}", hide_index=True, use_container_width=True,
+                disabled=["id", "Pedido", "Início expedição", "Qtd. NFs"],
+                column_config={"id": None, "Excluir": st.column_config.CheckboxColumn(width="small"),
+                               "Início expedição": st.column_config.DateColumn(format="DD/MM/YYYY")},
+            )
+            sel = edited[edited["Excluir"]]
+            if not sel.empty:
+                n_nfs = int(sel["Qtd. NFs"].sum())
+                also_nfs = st.checkbox(f"Excluir também as {n_nfs} NF(s) vinculadas (com rastreio e histórico)",
+                                       key="del_ord_nfs", disabled=n_nfs == 0)
+                ignore = also_nfs and st.checkbox("Ignorar essas NFs nas próximas importações", value=True,
+                                                  key="del_ord_ignore")
+                if not also_nfs and n_nfs:
+                    st.caption(f"As {n_nfs} NF(s) vinculadas continuarão cadastradas, sem pedido.")
+                confirm = st.checkbox(f"Confirmo a exclusão de {len(sel)} pedido(s)", key="del_ord_confirm")
+                if st.button("🗑️ Excluir pedidos selecionados", type="primary", disabled=not confirm):
+                    try:
+                        ids = sel["id"].astype(int).tolist()
+                        removed_nfs = []
+                        if also_nfs:
+                            removed_nfs = [str(i["nf_number"]) for i in get_rows("invoices", "nf_number,order_id")
+                                           if i.get("order_id") in ids]
+                            delete_invoices(removed_nfs, ignore)
+                        for part in chunks(ids, 200):
+                            DB.table("orders").delete().in_("id", part).execute()
+                        invalidate_cache()
+                        audit("ORDERS_DELETED", f"Pedidos: {', '.join(sel['Pedido'])}"
+                              + (f"; NFs excluídas: {', '.join(removed_nfs)}" if removed_nfs else ""))
+                        for k in ("del_ord_confirm", "del_ord_nfs", "del_ord_ignore", "ep_order", "fr_order"):
+                            st.session_state.pop(k, None)
+                        st.session_state["del_ord_version"] = ver + 1
+                        flash(f"{len(ids)} pedido(s) excluído(s)" + (f" e {len(removed_nfs)} NF(s)." if removed_nfs else "."))
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Não foi possível excluir: {exc}")
+
+    with tab_nf:
+        base = load_link_table()
+        if base.empty:
+            st.info("Nenhuma NF cadastrada.")
+        else:
+            c1, c2 = st.columns([2, 1])
+            search = c1.text_input("Buscar NF, pedido ou destinatário", key="del_nf_search")
+            mode = c2.radio("Mostrar", ["Todas", "Sem pedido", "Vinculadas"], horizontal=True, key="del_nf_mode")
+            view = base.copy()
+            if mode == "Sem pedido":
+                view = view[view["order_id"].isna()]
+            elif mode == "Vinculadas":
+                view = view[view["order_id"].notna()]
+            if search:
+                q = search.strip()
+                view = view[
+                    view["nf_number"].str.contains(q, case=False, regex=False)
+                    | view["order_number"].str.contains(q, case=False, regex=False)
+                    | view["destinatario"].str.contains(q, case=False, regex=False)
+                ]
+            view = view.sort_values(["order_number", "nf_number"])
+            table = pd.DataFrame({
+                "Excluir": False,
+                "NF": view["nf_number"].values,
+                "Pedido": view["order_number"].values,
+                "Destinatário": view["destinatario"].values,
+                "Última ocorrência": view["ultima_ocorrencia"].values,
+            })
+            ver = st.session_state.get("del_nf_version", 0)
+            edited = st.data_editor(
+                table, key=f"del_nf_{ver}_{mode}_{search}", hide_index=True, use_container_width=True,
+                disabled=["NF", "Pedido", "Destinatário", "Última ocorrência"],
+                column_config={"Excluir": st.column_config.CheckboxColumn(width="small")},
+            )
+            sel = edited.loc[edited["Excluir"], "NF"].astype(str).tolist()
+            if sel:
+                st.write(f"**{len(sel)} NF(s)** serão excluídas junto com o rastreio atual e o histórico.")
+                ignore = st.checkbox("Ignorar essas NFs nas próximas importações (recomendado — senão elas voltam "
+                                     "se ainda estiverem no arquivo da transportadora)", value=True, key="del_nf_ignore")
+                confirm = st.checkbox(f"Confirmo a exclusão de {len(sel)} NF(s)", key="del_nf_confirm")
+                if st.button("🗑️ Excluir NFs selecionadas", type="primary", disabled=not confirm):
+                    try:
+                        delete_invoices(sel, ignore)
+                        audit("INVOICES_DELETED", f"NFs: {', '.join(sel)}" + ("; ignoradas nas importações" if ignore else ""))
+                        for k in ("del_nf_confirm", "del_nf_ignore"):
+                            st.session_state.pop(k, None)
+                        st.session_state["del_nf_version"] = ver + 1
+                        flash(f"{len(sel)} NF(s) excluída(s).")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Não foi possível excluir: {exc}")
+
+    with tab_ign:
+        try:
+            ignored = get_rows("ignored_invoices", "nf_number,deleted_at", order="deleted_at", desc=True)
+        except Exception:
+            st.warning("Execute `migrations/v6_frete_e_exclusao.sql` no Supabase para usar a lista de NFs ignoradas.")
+            ignored = None
+        if ignored is not None:
+            if not ignored:
+                st.caption("Nenhuma NF na lista. NFs excluídas com a opção “ignorar” aparecem aqui.")
+            else:
+                st.caption("Estas NFs são puladas na importação. Remova da lista para que voltem na próxima importação.")
+                ign = pd.DataFrame(ignored)
+                ign["deleted_at"] = ign["deleted_at"].apply(to_local_str)
+                st.dataframe(ign.rename(columns={"nf_number": "NF", "deleted_at": "Excluída em"}),
+                             hide_index=True, use_container_width=True)
+                restore = st.multiselect("Remover da lista", ign["nf_number"].tolist(), key="del_restore")
+                if st.button("Remover da lista", disabled=not restore):
+                    for part in chunks(restore, 200):
+                        DB.table("ignored_invoices").delete().in_("nf_number", part).execute()
+                    invalidate_cache()
+                    audit("IGNORED_INVOICES_RESTORED", f"NFs: {', '.join(restore)}")
+                    flash(f"{len(restore)} NF(s) removida(s) da lista; voltarão na próxima importação.")
+                    st.rerun()
 
 
 def page_minha_senha():
@@ -1628,8 +1982,8 @@ def page_usuarios():
                 new_email = st.text_input("E-mail")
                 new_password = st.text_input("Senha inicial", type="password")
                 new_role_label = st.selectbox("Perfil", ["Operador", "Consulta", "Administrador"])
-                new_can_edit = st.checkbox("Pode editar vínculos entre pedidos e NFs",
-                                           help="Administradores sempre podem editar.")
+                st.caption("Permissões especiais (administradores sempre têm todas)")
+                new_perms = {c: st.checkbox(label, key=f"new_perm_{c}") for c, label in PERMISSIONS.items()}
                 create_btn = st.form_submit_button("Criar usuário", type="primary")
             if create_btn:
                 role_map = {"Administrador": "admin", "Operador": "operator", "Consulta": "viewer"}
@@ -1661,75 +2015,79 @@ def page_usuarios():
                             "role": role_map[new_role_label],
                             "is_active": True,
                         }).eq("id", str(created.id)).execute()
-                        if new_can_edit:
+                        chosen = {c: True for c, v in (new_perms or {}).items() if v}
+                        if chosen:
                             try:
-                                service_client().table("profiles").update({"can_edit_links": True}).eq("id", str(created.id)).execute()
+                                service_client().table("profiles").update(chosen).eq("id", str(created.id)).execute()
                             except Exception:
-                                st.warning("Usuário criado, mas a permissão de vínculos exige a migração V5 no banco.")
+                                st.warning("Usuário criado, mas as permissões especiais exigem as migrações do banco.")
                         audit("USER_CREATED", f"Usuário {new_username.strip()} criado como {role_map[new_role_label]}.")
                         flash("Usuário criado.")
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Não foi possível criar o usuário: {exc}")
 
-        has_perm_col = True
-        try:
-            users_rows = fetch_all(DB, "profiles", PROFILE_COLS + ",can_edit_links", order="full_name")
-        except Exception:
-            has_perm_col = False
-            users_rows = fetch_all(DB, "profiles", PROFILE_COLS, order="full_name")
+        users_rows, perm_cols = select_profiles(DB, order="full_name")
         users_df = df_from(users_rows)
-        if not users_df.empty and "can_edit_links" not in users_df.columns:
-            users_df["can_edit_links"] = False
+        for col in PERMISSIONS:
+            if not users_df.empty and col not in users_df.columns:
+                users_df[col] = False
         if not users_df.empty:
             users_view = users_df.copy()
             users_view["role"] = users_view["role"].map(ROLE_LABELS)
             users_view["is_active"] = users_view["is_active"].map({True: "Ativo", False: "Inativo"})
-            users_view["can_edit_links"] = [
-                True if r == "admin" else bool(v) for r, v in zip(users_df["role"], users_df["can_edit_links"])
-            ]
+            for col in PERMISSIONS:
+                users_view[col] = [True if r == "admin" else bool(v) for r, v in zip(users_df["role"], users_df[col].fillna(False))]
             for col in ["created_at", "last_login"]:
                 users_view[col] = users_view[col].apply(to_local_str)
-            st.dataframe(users_view.rename(columns={
-                "username": "Usuário", "email": "E-mail", "full_name": "Nome", "role": "Perfil",
-                "is_active": "Status", "created_at": "Criado em", "last_login": "Último login",
-                "can_edit_links": "Edita vínculos",
-            }).drop(columns=["id"]), use_container_width=True, hide_index=True)
+            st.dataframe(
+                users_view.rename(columns={
+                    "username": "Usuário", "email": "E-mail", "full_name": "Nome", "role": "Perfil",
+                    "is_active": "Status", "created_at": "Criado em", "last_login": "Último login",
+                    **PERMISSIONS,
+                }).drop(columns=["id"]),
+                use_container_width=True, hide_index=True,
+                column_config={label: st.column_config.CheckboxColumn() for label in PERMISSIONS.values()},
+            )
 
-            st.markdown("##### Permissão para editar vínculos")
-            if not has_perm_col:
-                st.warning("Para liberar essa permissão, execute antes o arquivo `migrations/v5_permissoes_e_correcoes.sql` "
-                           "no SQL Editor do Supabase.")
-            else:
-                st.caption("Marque quem pode mover, remover ou corrigir vínculos entre pedidos e NFs. "
-                           "Administradores sempre podem.")
-                perm = users_df[users_df["role"] != "admin"][["id", "full_name", "username", "role", "can_edit_links"]].copy()
-                perm["can_edit_links"] = perm["can_edit_links"].fillna(False).astype(bool)
+            st.markdown("##### Permissões especiais")
+            missing_perm = [PERMISSIONS[c] for c in PERMISSIONS if c not in perm_cols]
+            if missing_perm:
+                st.warning("Algumas permissões ainda não existem no banco (" + ", ".join(missing_perm) + "). "
+                           "Execute os arquivos da pasta `migrations/` no SQL Editor do Supabase, em ordem.")
+            if perm_cols:
+                st.caption("Marque o que cada usuário pode fazer além do perfil. Administradores sempre podem tudo.")
+                perm = users_df[users_df["role"] != "admin"][["id", "full_name", "username", "role"] + perm_cols].copy()
+                for col in perm_cols:
+                    perm[col] = perm[col].fillna(False).astype(bool)
                 perm["role"] = perm["role"].map(ROLE_LABELS)
                 if perm.empty:
                     st.caption("Não há usuários além de administradores.")
                 else:
                     pver = st.session_state.get("perm_version", 0)
+                    labels = {c: PERMISSIONS[c] for c in perm_cols}
                     edited_perm = st.data_editor(
-                        perm.rename(columns={"full_name": "Nome", "username": "Usuário", "role": "Perfil",
-                                             "can_edit_links": "Pode editar vínculos"}),
+                        perm.rename(columns={"full_name": "Nome", "username": "Usuário", "role": "Perfil", **labels}),
                         key=f"perm_editor_{pver}",
                         hide_index=True,
                         use_container_width=True,
                         disabled=["id", "Nome", "Usuário", "Perfil"],
-                        column_config={"id": None, "Pode editar vínculos": st.column_config.CheckboxColumn()},
+                        column_config={"id": None, **{lb: st.column_config.CheckboxColumn() for lb in labels.values()}},
                     )
-                    changed = edited_perm[edited_perm["Pode editar vínculos"].values != perm["can_edit_links"].values]
-                    if st.button(f"Salvar permissões ({len(changed)} alteração(ões))", type="primary",
-                                 disabled=changed.empty):
+                    changes = []
+                    for i in range(len(perm)):
+                        upd = {c: bool(edited_perm.iloc[i][labels[c]]) for c in perm_cols
+                               if bool(edited_perm.iloc[i][labels[c]]) != bool(perm.iloc[i][c])}
+                        if upd:
+                            changes.append((perm.iloc[i]["id"], perm.iloc[i]["username"], upd))
+                    if st.button(f"Salvar permissões ({len(changes)} usuário(s) alterado(s))", type="primary",
+                                 disabled=not changes):
                         try:
-                            for _, r in changed.iterrows():
-                                service_client().table("profiles").update(
-                                    {"can_edit_links": bool(r["Pode editar vínculos"])}
-                                ).eq("id", str(r["id"])).execute()
-                            audit("LINK_PERMISSION_UPDATED", "; ".join(
-                                f"{r['Usuário']}: {'liberado' if r['Pode editar vínculos'] else 'removido'}"
-                                for _, r in changed.iterrows()
+                            for uid, uname, upd in changes:
+                                service_client().table("profiles").update(upd).eq("id", str(uid)).execute()
+                            audit("PERMISSIONS_UPDATED", "; ".join(
+                                f"{uname}: " + ", ".join(f"{PERMISSIONS[c]} {'liberado' if v else 'removido'}" for c, v in upd.items())
+                                for uid, uname, upd in changes
                             ))
                             st.session_state["perm_version"] = pver + 1
                             flash("Permissões atualizadas.")
@@ -1809,8 +2167,12 @@ if role in ("admin", "operator"):
     ]
 if can_edit_links():
     operacao.append(st.Page(page_editar_vinculos, title="Editar vínculos", icon=":material/edit_note:", url_path="editar-vinculos"))
+if user_can("can_edit_freight"):
+    operacao.append(st.Page(page_data_frete, title="Data de frete", icon=":material/event:", url_path="data-frete"))
 if role in ("admin", "operator"):
     operacao.append(st.Page(page_importar, title="Importar rastreio", icon=":material/upload_file:", url_path="importar"))
+if user_can("can_delete_records"):
+    operacao.append(st.Page(page_excluir, title="Excluir registros", icon=":material/delete:", url_path="excluir"))
 if operacao:
     sections["Operação"] = operacao
 conta = [st.Page(page_minha_senha, title="Minha senha", icon=":material/key:", url_path="minha-senha")]
