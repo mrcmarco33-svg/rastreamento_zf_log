@@ -2,6 +2,17 @@
 
 Esta versão substitui o SQLite por **Supabase PostgreSQL** e o login local por **Supabase Auth**.
 
+## Novidades da interface (V5)
+
+- Visual novo com a identidade **Gree**: logo na barra lateral e no cabeçalho, menu em seções (Consulta, Operação, Conta) e cards de indicadores.
+- **Editar vínculos**: tela nova com duas formas de edição:
+  - *Por nota fiscal*: tabela editável em que a coluna **Pedido** pode ser trocada (ou marcada como “sem pedido”); as alterações só são gravadas ao clicar em **Salvar alterações**, com prévia do que muda.
+  - *Por pedido*: corrigir número e data de início do pedido, mover/remover NFs, adicionar NFs livres e (administrador) excluir o pedido.
+- **Vincular NFs** com seleção por caixa de marcação na própria tabela.
+- **Kanban** mais leve (cartões em HTML, limite por coluna e busca).
+- **Minha senha**: cada usuário troca a própria senha.
+- Logos ficam em `assets/` e o tema em `.streamlit/config.toml`.
+
 ## O que continua igual
 
 - Cadastro do pedido e data de início da expedição.

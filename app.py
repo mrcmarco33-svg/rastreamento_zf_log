@@ -1,39 +1,215 @@
 import os
 import re
+import html
+import base64
 import hashlib
 from io import BytesIO
+from pathlib import Path
 from datetime import datetime, date, timezone
 
 import pandas as pd
 import streamlit as st
 from supabase import create_client
 
+BASE_DIR = Path(__file__).resolve().parent
+ASSETS = BASE_DIR / "assets"
+LOGO_SIDEBAR = ASSETS / "gree_logo.png"          # logo azul com fundo (barra lateral)
+LOGO_BRANCO = ASSETS / "gree_logo_branco.png"    # logo branca transparente (cabeçalho azul)
+
 st.set_page_config(
-    page_title="Controle de Expedições",
-    page_icon="🚚",
+    page_title="ZF Log · Rastreamento de Expedições",
+    page_icon=str(LOGO_SIDEBAR) if LOGO_SIDEBAR.exists() else "🚚",
     layout="wide",
 )
 
-st.markdown(
-    """
-    <style>
-    .marca-dagua {
-        position: fixed;
-        bottom: 10px;
-        right: 20px;
-        font-size: 13px;
-        color: rgba(120, 120, 120, 0.75);
-        z-index: 9999;
-        pointer-events: none;
-    }
-    </style>
+# -----------------------------
+# Identidade visual (Gree)
+# -----------------------------
+GREE_BLUE = "#2F5FD9"
+GREE_BLUE_DARK = "#1E4FC8"
 
-    <div class="marca-dagua">
-        Desenvolvido por: Marco Antonio
-    </div>
-    """,
-    unsafe_allow_html=True
+STATUS_COLORS = {
+    "Entregue": "#16A34A",
+    "Em trânsito": "#2F5FD9",
+    "Preparação": "#7C3AED",
+    "Atenção": "#F59E0B",
+    "Atrasado": "#DC2626",
+    "Aguardando frete": "#64748B",
+    "Sem rastreio": "#94A3B8",
+}
+
+
+@st.cache_data(show_spinner=False)
+def _img_b64(path_str):
+    path = Path(path_str)
+    if not path.exists():
+        return ""
+    return base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+st.markdown(
+    f"""
+<style>
+:root {{ --gree: {GREE_BLUE}; --gree-dark: {GREE_BLUE_DARK}; }}
+[data-testid="stMainBlockContainer"], .block-container {{ padding-top: 1.2rem; max-width: 1400px; }}
+/* Barra lateral */
+[data-testid="stSidebar"] {{ background: #FFFFFF; border-right: 1px solid #E6EAF2; }}
+[data-testid="stSidebarNav"] {{ padding-top: .25rem; }}
+[data-testid="stNavSectionHeader"] {{ color: #475569; font-weight: 600; font-size: .85rem; text-transform: none; }}
+[data-testid="stSidebarNavLink"] {{ border-radius: 8px; margin: 1px 0; }}
+[data-testid="stSidebarNavLink"]:hover {{ background: #EEF2FC; }}
+[data-testid="stSidebarNavLink"][aria-current="page"] {{ background: #E3EAFB; }}
+[data-testid="stLogo"] {{ height: 2.4rem; max-width: 100%; }}
+.zf-usercard {{ border: 1px solid #E6EAF2; border-radius: 12px; padding: .8rem 1rem; background: #FAFBFE; margin-bottom: .5rem; }}
+.zf-usercard .nm {{ font-weight: 700; color: #1F2A44; }}
+.zf-usercard .rl {{ font-size: .82rem; color: #64748B; }}
+/* Cabeçalho */
+.zf-header {{ background: linear-gradient(100deg, var(--gree-dark) 0%, var(--gree) 55%, #4C7BEA 100%);
+  border-radius: 14px; padding: 1.1rem 1.6rem; display: flex; align-items: center; justify-content: space-between;
+  box-shadow: 0 8px 22px rgba(47,95,217,.22); margin-bottom: 1.1rem; gap: 1rem; flex-wrap: wrap; }}
+.zf-header .left {{ display: flex; align-items: center; gap: 1.2rem; }}
+.zf-header img {{ height: 30px; }}
+.zf-header .sep {{ width: 1px; align-self: stretch; background: rgba(255,255,255,.35); }}
+.zf-header .ttl {{ color: #fff; font-size: 1.35rem; font-weight: 700; line-height: 1.2; }}
+.zf-header .sub {{ color: rgba(255,255,255,.85); font-size: .9rem; }}
+.zf-header .pill {{ background: rgba(255,255,255,.18); color: #fff; border-radius: 999px; padding: .35rem .9rem;
+  font-size: .85rem; font-weight: 600; white-space: nowrap; }}
+/* Cards de indicadores */
+.zf-kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin: .2rem 0 1.2rem; }}
+.zf-kpi {{ background: #fff; border: 1px solid #E6EAF2; border-left: 4px solid var(--gree); border-radius: 12px;
+  padding: .9rem 1.1rem; box-shadow: 0 1px 2px rgba(16,24,40,.04); }}
+.zf-kpi .lbl {{ color: #334155; font-size: .9rem; }}
+.zf-kpi .val {{ color: #12203F; font-size: 2rem; font-weight: 800; line-height: 1.25; }}
+.zf-kpi .hint {{ color: #64748B; font-size: .78rem; }}
+/* Kanban */
+.kb-head {{ display: flex; justify-content: space-between; align-items: center; font-weight: 700; color: #1F2A44;
+  border-top: 4px solid #CBD5E1; background: #F8FAFD; border-radius: 10px; padding: .55rem .8rem; margin-bottom: .6rem; }}
+.kb-head .n {{ background: #fff; border-radius: 999px; padding: 0 .55rem; font-size: .85rem; border: 1px solid #E2E8F0; }}
+.kb-card {{ background: #fff; border: 1px solid #E6EAF2; border-radius: 10px; padding: .65rem .8rem; margin-bottom: .55rem;
+  box-shadow: 0 1px 2px rgba(16,24,40,.04); font-size: .84rem; color: #334155; }}
+.kb-card .t {{ font-weight: 700; color: #12203F; font-size: .92rem; }}
+.kb-card .m {{ color: #64748B; font-size: .78rem; }}
+.kb-card .d {{ float: right; font-weight: 800; color: var(--gree); }}
+.kb-card .late {{ color: #DC2626; font-weight: 700; font-size: .78rem; }}
+.zf-badge {{ display: inline-block; border-radius: 999px; padding: .1rem .6rem; font-size: .75rem; font-weight: 600; color: #fff; }}
+/* Login */
+.zf-login-head {{ background: linear-gradient(100deg, var(--gree-dark), var(--gree)); border-radius: 14px 14px 0 0;
+  padding: 1.4rem; text-align: center; margin-top: 3rem; }}
+.zf-login-head img {{ height: 34px; }}
+.zf-login-head .ttl {{ color: #fff; font-weight: 700; font-size: 1.1rem; margin-top: .6rem; }}
+.zf-login-head .sub {{ color: rgba(255,255,255,.85); font-size: .85rem; }}
+/* Marca d'água */
+.marca-dagua {{ position: fixed; bottom: 10px; right: 20px; font-size: 12px; color: rgba(120,120,120,.7);
+  z-index: 9999; pointer-events: none; }}
+</style>
+<div class="marca-dagua">Desenvolvido por: Marco Antonio</div>
+""",
+    unsafe_allow_html=True,
 )
+
+
+def flash(message, kind="success"):
+    """Guarda uma mensagem para exibir após o st.rerun()."""
+    st.session_state["_flash"] = (kind, message)
+
+
+def show_flash():
+    item = st.session_state.pop("_flash", None)
+    if item:
+        kind, message = item
+        getattr(st, kind, st.info)(message)
+
+
+def page_header(title, subtitle=""):
+    user = st.session_state.get("auth_user") or {}
+    name = user.get("full_name") or user.get("username") or ""
+    logo = _img_b64(str(LOGO_BRANCO))
+    logo_html = f'<img src="data:image/png;base64,{logo}" alt="Gree">' if logo else "<b style='color:#fff'>GREE</b>"
+    pill = f'<div class="pill">👤 {html.escape(name)}</div>' if name else ""
+    st.markdown(
+        '<div class="zf-header"><div class="left">'
+        f'{logo_html}<div class="sep"></div>'
+        f'<div><div class="ttl">{html.escape(title)}</div><div class="sub">{html.escape(subtitle)}</div></div>'
+        f'</div>{pill}</div>',
+        unsafe_allow_html=True,
+    )
+    show_flash()
+
+
+def kpi_cards(items):
+    """items: lista de (rótulo, valor) ou (rótulo, valor, cor, dica)."""
+    parts = []
+    for item in items:
+        label, value = item[0], item[1]
+        color = item[2] if len(item) > 2 and item[2] else GREE_BLUE
+        hint = item[3] if len(item) > 3 else ""
+        hint_html = f'<div class="hint">{html.escape(str(hint))}</div>' if hint else ""
+        parts.append(
+            f'<div class="zf-kpi" style="border-left-color:{color}"><div class="lbl">{html.escape(str(label))}</div>'
+            f'<div class="val">{html.escape(str(value))}</div>{hint_html}</div>'
+        )
+    st.markdown('<div class="zf-kpis">' + "".join(parts) + "</div>", unsafe_allow_html=True)
+
+
+def fmt_date_br(value):
+    if value is None or value == "":
+        return "—"
+    dt = pd.to_datetime(value, errors="coerce")
+    if pd.isna(dt):
+        return str(value)
+    return dt.strftime("%d/%m/%Y")
+
+
+def login_screen():
+    st.markdown("<style>[data-testid='stSidebar'],[data-testid='stSidebarCollapsedControl']{display:none}</style>",
+                unsafe_allow_html=True)
+    left, center, right = st.columns([1, 1.1, 1])
+    with center:
+        logo = _img_b64(str(LOGO_BRANCO))
+        st.markdown(
+            '<div class="zf-login-head">'
+            + (f'<img src="data:image/png;base64,{logo}" alt="Gree">' if logo else "")
+            + '<div class="ttl">Rastreamento de Expedições · ZF Log</div>'
+            '<div class="sub">Acesso restrito</div></div>',
+            unsafe_allow_html=True,
+        )
+        with st.form("login_form", border=True):
+            login_value = st.text_input("Usuário ou e-mail")
+            password = st.text_input("Senha", type="password")
+            submitted = st.form_submit_button("Entrar", type="primary", use_container_width=True)
+
+        if submitted:
+            email = lookup_email(login_value)
+            if not email:
+                st.error("Usuário ou senha inválidos.")
+                st.stop()
+            try:
+                client = anon_client()
+                result = client.auth.sign_in_with_password({"email": email, "password": password})
+                session = getattr(result, "session", None)
+                user = getattr(result, "user", None)
+                if not session or not user:
+                    raise ValueError("Sessão não criada")
+
+                st.session_state["access_token"] = session.access_token
+                st.session_state["refresh_token"] = session.refresh_token
+
+                auth_client = authenticated_client()
+                profile = load_profile(str(user.id), auth_client)
+                if not profile or not profile.get("is_active", False):
+                    clear_session()
+                    st.error("Usuário inativo ou sem perfil de acesso.")
+                    st.stop()
+
+                st.session_state["auth_user"] = profile
+                # Atualiza last_login via service role para não ampliar permissões do usuário sobre o perfil.
+                service_client().table("profiles").update({"last_login": utc_now_iso()}).eq("id", str(user.id)).execute()
+                audit("LOGIN_SUCCESS", "Login realizado.")
+                st.rerun()
+            except Exception:
+                clear_session()
+                st.error("Usuário ou senha inválidos.")
+    st.stop()
 
 ROLE_LABELS = {
     "admin": "Administrador",
@@ -210,48 +386,6 @@ def audit(action, details="", username=None):
         pass
 
 
-def login_screen():
-    st.title("🚚 Controle de Expedições e Rastreio")
-    st.caption("Acesso restrito · Supabase")
-    left, center, right = st.columns([1, 1.2, 1])
-    with center:
-        with st.form("login_form"):
-            login_value = st.text_input("Usuário ou e-mail")
-            password = st.text_input("Senha", type="password")
-            submitted = st.form_submit_button("Entrar", type="primary", use_container_width=True)
-
-        if submitted:
-            email = lookup_email(login_value)
-            if not email:
-                st.error("Usuário ou senha inválidos.")
-                st.stop()
-            try:
-                client = anon_client()
-                result = client.auth.sign_in_with_password({"email": email, "password": password})
-                session = getattr(result, "session", None)
-                user = getattr(result, "user", None)
-                if not session or not user:
-                    raise ValueError("Sessão não criada")
-
-                st.session_state["access_token"] = session.access_token
-                st.session_state["refresh_token"] = session.refresh_token
-
-                auth_client = authenticated_client()
-                profile = load_profile(str(user.id), auth_client)
-                if not profile or not profile.get("is_active", False):
-                    clear_session()
-                    st.error("Usuário inativo ou sem perfil de acesso.")
-                    st.stop()
-
-                st.session_state["auth_user"] = profile
-                # Atualiza last_login via service role para não ampliar permissões do usuário sobre o perfil.
-                service_client().table("profiles").update({"last_login": utc_now_iso()}).eq("id", str(user.id)).execute()
-                audit("LOGIN_SUCCESS", "Login realizado.")
-                st.rerun()
-            except Exception:
-                clear_session()
-                st.error("Usuário ou senha inválidos.")
-    st.stop()
 
 
 def ensure_logged_in():
@@ -695,35 +829,45 @@ def load_linked():
     return pd.DataFrame(rows)
 
 
-# -----------------------------
-# Layout global
-# -----------------------------
-st.sidebar.success(f"{CURRENT_USER.get('full_name') or CURRENT_USER.get('username')}")
-st.sidebar.caption(f"{ROLE_LABELS.get(CURRENT_USER.get('role'), CURRENT_USER.get('role'))} · @{CURRENT_USER.get('username')}")
-if st.sidebar.button("Sair", use_container_width=True):
-    audit("LOGOUT", "Logout realizado.")
-    try:
-        DB.auth.sign_out()
-    except Exception:
-        pass
-    clear_session()
-    st.rerun()
+def load_link_table():
+    """Todas as NFs com o pedido atual (se houver) e o último rastreio."""
+    orders = fetch_all(DB, "orders", "id,order_number")
+    invoices = fetch_all(DB, "invoices", "nf_number,order_id")
+    tracking = fetch_all(DB, "tracking_current", "nf_number,destinatario,cidade_destinatario,uf_destinatario,ultima_ocorrencia,data_ultima_ocorrencia")
+    order_map = {o["id"]: str(o["order_number"]) for o in orders}
+    track_map = {t["nf_number"]: t for t in tracking}
+    rows = []
+    for inv in invoices:
+        t = track_map.get(inv["nf_number"], {})
+        local = " / ".join(x for x in [t.get("cidade_destinatario") or "", t.get("uf_destinatario") or ""] if x)
+        rows.append({
+            "nf_number": str(inv["nf_number"]),
+            "order_id": inv.get("order_id"),
+            "order_number": order_map.get(inv.get("order_id"), ""),
+            "destinatario": t.get("destinatario") or "",
+            "local": local,
+            "ultima_ocorrencia": t.get("ultima_ocorrencia") or "",
+            "data_ultima_ocorrencia": t.get("data_ultima_ocorrencia") or "",
+        })
+    return pd.DataFrame(rows, columns=["nf_number", "order_id", "order_number", "destinatario", "local", "ultima_ocorrencia", "data_ultima_ocorrencia"])
 
-menu = ["📊 Painel", "🗂️ Kanban", "🕘 Histórico"]
-if CURRENT_USER["role"] in ("admin", "operator"):
-    menu += ["➕ Novo pedido", "🔗 Vincular NFs", "📥 Importar rastreio", "⚙️ Gerenciar vínculos"]
-if CURRENT_USER["role"] == "admin":
-    menu += ["👥 Usuários"]
 
-page = st.sidebar.radio("Menu", menu)
+def set_invoices_order(nfs, order_id):
+    """Vincula (order_id) ou desvincula (None) um lote de NFs."""
+    nfs = [str(n) for n in nfs]
+    for part in chunks(nfs, 200):
+        if part:
+            DB.table("invoices").update({"order_id": order_id}).in_("nf_number", part).execute()
 
-st.title("🚚 Controle de Expedições e Rastreio")
+
+SEM_PEDIDO = "— sem pedido —"
 
 
 # -----------------------------
 # Páginas
 # -----------------------------
-if page == "📊 Painel":
+def page_painel():
+    page_header("Painel", "Pedidos, notas fiscais e indicadores de rastreio")
     df = load_dashboard()
     orders = load_orders()
     invoices_all = fetch_all(DB, "invoices", "nf_number,order_id")
@@ -731,124 +875,172 @@ if page == "📊 Painel":
     total_nfs = len(invoices_all)
     linked_nfs = sum(1 for i in invoices_all if i.get("order_id") is not None)
     unlinked_nfs = total_nfs - linked_nfs
+    late = int(df["prazo_atrasado"].sum()) if not df.empty else 0
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Pedidos cadastrados", total_orders)
-    c2.metric("NFs conhecidas", total_nfs)
-    c3.metric("NFs vinculadas", linked_nfs)
-    c4.metric("NFs aguardando vínculo", unlinked_nfs)
+    kpi_cards([
+        ("Pedidos cadastrados", total_orders),
+        ("NFs conhecidas", total_nfs),
+        ("NFs vinculadas", linked_nfs, STATUS_COLORS["Entregue"]),
+        ("NFs aguardando vínculo", unlinked_nfs, STATUS_COLORS["Atenção"]),
+        ("Prazo de entrega vencido", late, STATUS_COLORS["Atrasado"]),
+    ])
 
     if df.empty:
         st.info("Nenhum pedido cadastrado.")
-    else:
-        f1, f2, f3 = st.columns(3)
-        search = f1.text_input("Buscar pedido / NF / destinatário")
-        status_options = sorted(df["status"].dropna().unique().tolist())
-        status_filter = f2.multiselect("Status", status_options)
-        only_late = f3.checkbox("Somente prazo vencido")
+        return
 
-        view = df.copy()
-        if search:
-            mask = (
-                view["pedido"].fillna("").astype(str).str.contains(search, case=False, regex=False)
-                | view["nota_fiscal"].fillna("").astype(str).str.contains(search, case=False, regex=False)
-                | view["destinatario"].fillna("").astype(str).str.contains(search, case=False, regex=False)
-            )
-            view = view[mask]
-        if status_filter:
-            view = view[view["status"].isin(status_filter)]
-        if only_late:
-            view = view[view["prazo_atrasado"]]
+    st.subheader("Acompanhamento")
+    f1, f2, f3 = st.columns([2, 2, 1])
+    search = f1.text_input("Buscar pedido, NF ou destinatário")
+    status_options = sorted(df["status"].dropna().unique().tolist())
+    status_filter = f2.multiselect("Status", status_options)
+    f3.write("")
+    only_late = f3.checkbox("Somente prazo vencido")
 
-        display = view[[
-            "pedido", "inicio_expedicao", "data_frete", "dias_em_expedicao", "contagem_dias_status",
-            "nota_fiscal", "status", "ultima_ocorrencia", "data_ultima_ocorrencia", "prazo_entrega",
-            "destinatario", "cidade_destinatario", "uf_destinatario", "cte", "minuta", "prazo_atrasado"
-        ]].rename(columns={
-            "pedido": "Pedido",
-            "inicio_expedicao": "Início expedição",
-            "data_frete": "Data Frete",
-            "dias_em_expedicao": "Dias até o frete",
-            "contagem_dias_status": "Contagem",
-            "nota_fiscal": "NF",
-            "status": "Status",
-            "ultima_ocorrencia": "Última ocorrência",
-            "data_ultima_ocorrencia": "Data ocorrência",
-            "prazo_entrega": "Prazo entrega",
-            "destinatario": "Destinatário",
-            "cidade_destinatario": "Cidade",
-            "uf_destinatario": "UF",
-            "cte": "CT-e",
-            "minuta": "Minuta",
-            "prazo_atrasado": "Prazo vencido",
-        })
-        st.dataframe(display, use_container_width=True, hide_index=True)
-        st.download_button(
-            "⬇️ Exportar painel em CSV",
-            data=display.to_csv(index=False, sep=";", encoding="utf-8-sig"),
-            file_name=f"painel_rastreio_{date.today().isoformat()}.csv",
-            mime="text/csv",
+    view = df.copy()
+    if search:
+        mask = (
+            view["pedido"].fillna("").astype(str).str.contains(search, case=False, regex=False)
+            | view["nota_fiscal"].fillna("").astype(str).str.contains(search, case=False, regex=False)
+            | view["destinatario"].fillna("").astype(str).str.contains(search, case=False, regex=False)
         )
+        view = view[mask]
+    if status_filter:
+        view = view[view["status"].isin(status_filter)]
+    if only_late:
+        view = view[view["prazo_atrasado"]]
 
-elif page == "🗂️ Kanban":
+    display = view[[
+        "pedido", "inicio_expedicao", "data_frete", "dias_em_expedicao", "contagem_dias_status",
+        "nota_fiscal", "status", "ultima_ocorrencia", "data_ultima_ocorrencia", "prazo_entrega",
+        "destinatario", "cidade_destinatario", "uf_destinatario", "cte", "minuta", "prazo_atrasado"
+    ]].rename(columns={
+        "pedido": "Pedido",
+        "inicio_expedicao": "Início expedição",
+        "data_frete": "Data Frete",
+        "dias_em_expedicao": "Dias até o frete",
+        "contagem_dias_status": "Contagem",
+        "nota_fiscal": "NF",
+        "status": "Status",
+        "ultima_ocorrencia": "Última ocorrência",
+        "data_ultima_ocorrencia": "Data ocorrência",
+        "prazo_entrega": "Prazo entrega",
+        "destinatario": "Destinatário",
+        "cidade_destinatario": "Cidade",
+        "uf_destinatario": "UF",
+        "cte": "CT-e",
+        "minuta": "Minuta",
+        "prazo_atrasado": "Prazo vencido",
+    })
+    display["Início expedição"] = pd.to_datetime(display["Início expedição"], errors="coerce").dt.date
+    st.caption(f"{display['Pedido'].nunique()} pedido(s) · {display['NF'].notna().sum()} NF(s) nos filtros selecionados.")
+    st.dataframe(
+        display,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Início expedição": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Dias até o frete": st.column_config.NumberColumn(format="%d"),
+            "Prazo vencido": st.column_config.CheckboxColumn(),
+        },
+    )
+    st.download_button(
+        "⬇️ Exportar painel em CSV",
+        data=display.to_csv(index=False, sep=";", encoding="utf-8-sig"),
+        file_name=f"painel_rastreio_{date.today().isoformat()}.csv",
+        mime="text/csv",
+    )
+
+
+def page_kanban():
+    page_header("Kanban", "Situação de cada nota fiscal por etapa")
     df = load_dashboard()
     if df.empty:
         st.info("Nenhum pedido cadastrado.")
+        return
+
+    def kanban_bucket(r):
+        if r["status"] == "Entregue":
+            return "Entregue"
+        if r["status"] == "Atenção":
+            return "Atenção"
+        if bool(r["prazo_atrasado"]):
+            return "Atrasado"
+        if pd.isna(pd.to_datetime(r.get("data_frete"), dayfirst=True, errors="coerce")):
+            return "Aguardando frete"
+        return "Em trânsito"
+
+    df = df.copy()
+    df["kanban"] = df.apply(kanban_bucket, axis=1)
+
+    c1, c2 = st.columns([3, 1])
+    search = c1.text_input("Buscar pedido, NF ou destinatário", key="kb_search")
+    limit = c2.selectbox("Cartões por coluna", [30, 60, 120, 500], index=1)
+    if search:
+        mask = (
+            df["pedido"].fillna("").astype(str).str.contains(search, case=False, regex=False)
+            | df["nota_fiscal"].fillna("").astype(str).str.contains(search, case=False, regex=False)
+            | df["destinatario"].fillna("").astype(str).str.contains(search, case=False, regex=False)
+        )
+        df = df[mask]
+
+    columns = ["Aguardando frete", "Em trânsito", "Atrasado", "Atenção", "Entregue"]
+    cols = st.columns(len(columns))
+    for col, bucket in zip(cols, columns):
+        subset = df[df["kanban"] == bucket].sort_values("dias_em_expedicao", ascending=False, na_position="last")
+        color = STATUS_COLORS.get(bucket, GREE_BLUE)
+        cards = []
+        for _, r in subset.head(limit).iterrows():
+            esc = lambda v, d="—": html.escape(clean_scalar(v) or d)
+            dias = r.get("dias_em_expedicao")
+            dias_txt = "—" if pd.isna(dias) else f"{int(dias)}d"
+            local = " / ".join(x for x in [clean_scalar(r.get("cidade_destinatario")), clean_scalar(r.get("uf_destinatario"))] if x)
+            late = '<div class="late">⚠ Prazo de entrega vencido</div>' if bool(r.get("prazo_atrasado")) else ""
+            cards.append(
+                f'<div class="kb-card"><span class="d" title="Dias até o frete">{dias_txt}</span>'
+                f'<div class="t">Pedido {esc(r.get("pedido"))}</div>'
+                f'<div class="m">NF {esc(r.get("nota_fiscal"), "sem NF")}</div>'
+                f'<div>{esc(r.get("destinatario"), "Sem destinatário")}</div>'
+                + (f'<div class="m">{html.escape(local)}</div>' if local else "")
+                + f'<div class="m">Início {fmt_date_br(r.get("inicio_expedicao"))} · Frete {esc(r.get("data_frete"), "aguardando")}'
+                f' · Prazo {esc(r.get("prazo_entrega"))}</div>{late}'
+                f'<div style="margin-top:.3rem">{esc(r.get("ultima_ocorrencia"), "Sem rastreio")}</div></div>'
+            )
+        extra = len(subset) - limit
+        if extra > 0:
+            cards.append(f'<div class="m" style="text-align:center;color:#64748B">+ {extra} cartão(ões) não exibido(s)</div>')
+        if not cards:
+            cards.append('<div class="m" style="text-align:center;color:#94A3B8">Nenhum item</div>')
+        with col:
+            st.markdown(
+                f'<div class="kb-head" style="border-top-color:{color}">{bucket}<span class="n">{len(subset)}</span></div>'
+                + "".join(cards),
+                unsafe_allow_html=True,
+            )
+
+
+def page_historico():
+    page_header("Histórico", "Linha do tempo de rastreio por nota fiscal")
+    invoices = fetch_all(DB, "invoices", "nf_number", order="nf_number")
+    all_nfs = [r["nf_number"] for r in invoices]
+    if not all_nfs:
+        st.info("Importe um CSV para consultar o histórico.")
+        return
+    nf = st.selectbox("Nota fiscal (digite para buscar)", all_nfs)
+    hist = load_history(nf)
+    if hist.empty:
+        st.info("Sem histórico para esta NF.")
     else:
-        def kanban_bucket(r):
-            if r["status"] == "Entregue":
-                return "Entregue"
-            if r["status"] == "Atenção":
-                return "Atenção"
-            if bool(r["prazo_atrasado"]):
-                return "Atrasado"
-            if pd.isna(pd.to_datetime(r.get("data_frete"), dayfirst=True, errors="coerce")):
-                return "Aguardando frete"
-            return "Em trânsito"
+        st.dataframe(hist, use_container_width=True, hide_index=True)
 
-        df = df.copy()
-        df["kanban"] = df.apply(kanban_bucket, axis=1)
-        columns = ["Aguardando frete", "Em trânsito", "Atrasado", "Atenção", "Entregue"]
-        cols = st.columns(len(columns))
-        for col, bucket in zip(cols, columns):
-            subset = df[df["kanban"] == bucket]
-            with col:
-                st.subheader(f"{bucket} · {len(subset)}")
-                if subset.empty:
-                    st.caption("Nenhum item")
-                for _, r in subset.iterrows():
-                    pedido = clean_scalar(r.get("pedido")) or "—"
-                    nf = clean_scalar(r.get("nota_fiscal")) or "Sem NF"
-                    destino = clean_scalar(r.get("destinatario")) or "Sem destinatário"
-                    cidade = clean_scalar(r.get("cidade_destinatario"))
-                    uf = clean_scalar(r.get("uf_destinatario"))
-                    local = " / ".join(x for x in [cidade, uf] if x)
-                    dias = r.get("dias_em_expedicao")
-                    dias_txt = "—" if pd.isna(dias) else str(int(dias))
-                    inicio = clean_scalar(r.get("inicio_expedicao")) or "—"
-                    data_frete = clean_scalar(r.get("data_frete")) or "Aguardando"
-                    prazo = clean_scalar(r.get("prazo_entrega")) or "—"
-                    ocorrencia = clean_scalar(r.get("ultima_ocorrencia")) or "Sem rastreio"
-                    with st.container(border=True):
-                        st.markdown(f"**Pedido {pedido}**")
-                        st.caption(f"NF {nf}")
-                        st.write(destino)
-                        if local:
-                            st.caption(local)
-                        st.metric("Dias até o frete", dias_txt)
-                        st.caption(f"Início: {inicio} · Data Frete: {data_frete}")
-                        st.caption(f"Prazo entrega: {prazo}")
-                        if bool(r.get("prazo_atrasado")):
-                            st.error("Prazo de entrega vencido")
-                        st.write(ocorrencia)
 
-elif page == "➕ Novo pedido":
+def page_novo_pedido():
     require_role("admin", "operator")
-    st.subheader("Cadastrar início da expedição")
-    st.write("O pedido é criado antes do vínculo da nota fiscal.")
-    with st.form("new_order", clear_on_submit=True):
-        order_number = st.text_input("Número do pedido *", placeholder="Ex.: PV123456")
-        expedition_start = st.date_input("Data de início da expedição *", value=date.today())
+    page_header("Novo pedido", "Cadastre o início da expedição antes de vincular as notas")
+    with st.form("new_order", clear_on_submit=True, border=True):
+        c1, c2 = st.columns(2)
+        order_number = c1.text_input("Número do pedido *", placeholder="Ex.: PV123456")
+        expedition_start = c2.date_input("Data de início da expedição *", value=date.today(), format="DD/MM/YYYY")
         submitted = st.form_submit_button("Cadastrar pedido", type="primary")
     if submitted:
         order_number = order_number.strip()
@@ -871,54 +1063,263 @@ elif page == "➕ Novo pedido":
 
     orders = load_orders()
     if not orders.empty:
-        st.divider()
         st.subheader("Pedidos recentes")
-        st.dataframe(
-            orders[["order_number", "expedition_start", "qtd_nfs"]].rename(columns={
-                "order_number": "Pedido",
-                "expedition_start": "Início expedição",
-                "qtd_nfs": "Qtd. NFs",
-            }),
-            use_container_width=True,
-            hide_index=True,
-        )
+        view = orders[["order_number", "expedition_start", "qtd_nfs"]].rename(columns={
+            "order_number": "Pedido", "expedition_start": "Início expedição", "qtd_nfs": "Qtd. NFs",
+        })
+        view["Início expedição"] = pd.to_datetime(view["Início expedição"], errors="coerce").dt.date
+        st.dataframe(view, use_container_width=True, hide_index=True,
+                     column_config={"Início expedição": st.column_config.DateColumn(format="DD/MM/YYYY")})
 
-elif page == "🔗 Vincular NFs":
+
+def page_vincular():
     require_role("admin", "operator")
-    st.subheader("Vincular notas fiscais a um pedido")
+    page_header("Vincular NFs", "Associe notas fiscais livres a um pedido")
     orders = load_orders()
     nfs = load_unlinked_invoices()
     if orders.empty:
         st.warning("Cadastre ao menos um pedido primeiro.")
-    elif nfs.empty:
+        return
+    if nfs.empty:
         st.info("Não há NFs livres. Importe um CSV de rastreio ou verifique os vínculos existentes.")
-    else:
-        order_map = {
-            f"{r['order_number']} — início {r['expedition_start']} — {r['qtd_nfs']} NF(s)": int(r["id"])
-            for _, r in orders.iterrows()
-        }
-        selected_order_label = st.selectbox("Pedido", list(order_map.keys()))
-        selected_order_id = order_map[selected_order_label]
-        st.dataframe(
-            nfs.rename(columns={
-                "nf_number": "NF", "destinatario": "Destinatário", "cidade_destinatario": "Cidade",
-                "uf_destinatario": "UF", "ultima_ocorrencia": "Última ocorrência",
-                "data_ultima_ocorrencia": "Data ocorrência", "cte": "CT-e", "minuta": "Minuta",
-            }).drop(columns=["occurrence_ts"], errors="ignore"),
-            use_container_width=True,
-            hide_index=True,
+        return
+
+    labels = {
+        int(r["id"]): f"{r['order_number']} — início {fmt_date_br(r['expedition_start'])} — {r['qtd_nfs']} NF(s)"
+        for _, r in orders.iterrows()
+    }
+    selected_order_id = st.selectbox("Pedido", list(labels.keys()), format_func=lambda i: labels[i])
+
+    st.caption("Marque as NFs na coluna **Vincular** e confirme.")
+    table = nfs.drop(columns=["occurrence_ts"], errors="ignore").rename(columns={
+        "nf_number": "NF", "destinatario": "Destinatário", "cidade_destinatario": "Cidade",
+        "uf_destinatario": "UF", "ultima_ocorrencia": "Última ocorrência",
+        "data_ultima_ocorrencia": "Data ocorrência", "cte": "CT-e", "minuta": "Minuta",
+    })
+    table.insert(0, "Vincular", False)
+    version = st.session_state.get("vinc_version", 0)
+    edited = st.data_editor(
+        table,
+        key=f"vinc_editor_{version}",
+        hide_index=True,
+        use_container_width=True,
+        disabled=[c for c in table.columns if c != "Vincular"],
+        column_config={"Vincular": st.column_config.CheckboxColumn(width="small")},
+    )
+    selected_nfs = edited.loc[edited["Vincular"], "NF"].astype(str).tolist()
+    if st.button(f"Vincular {len(selected_nfs)} NF(s) selecionada(s)", type="primary", disabled=not selected_nfs):
+        set_invoices_order(selected_nfs, selected_order_id)
+        audit("INVOICES_LINKED", f"Pedido ID {selected_order_id}; NFs: {', '.join(selected_nfs)}")
+        st.session_state["vinc_version"] = version + 1
+        flash(f"{len(selected_nfs)} NF(s) vinculada(s) ao pedido.")
+        st.rerun()
+
+
+def _tab_editar_por_nf(orders):
+    base = load_link_table()
+    if base.empty:
+        st.info("Nenhuma NF cadastrada ainda. Importe um CSV de rastreio.")
+        return
+
+    order_numbers = orders["order_number"].astype(str).tolist()
+    number_to_id = dict(zip(orders["order_number"].astype(str), orders["id"].astype(int)))
+
+    c1, c2 = st.columns([2, 1])
+    search = c1.text_input("Buscar NF, pedido ou destinatário", key="ev_search")
+    mode = c2.radio("Mostrar", ["Vinculadas", "Sem pedido", "Todas"], horizontal=True, key="ev_mode")
+
+    view = base.copy()
+    if mode == "Vinculadas":
+        view = view[view["order_id"].notna()]
+    elif mode == "Sem pedido":
+        view = view[view["order_id"].isna()]
+    if search:
+        s = search.strip()
+        view = view[
+            view["nf_number"].str.contains(s, case=False, regex=False)
+            | view["order_number"].str.contains(s, case=False, regex=False)
+            | view["destinatario"].str.contains(s, case=False, regex=False)
+        ]
+    view = view.sort_values(["order_number", "nf_number"]).reset_index(drop=True)
+
+    if view.empty:
+        st.info("Nenhuma NF encontrada com esses filtros.")
+        return
+
+    original = pd.DataFrame({
+        "NF": view["nf_number"],
+        "Pedido": view["order_number"].replace("", SEM_PEDIDO),
+        "Destinatário": view["destinatario"],
+        "Cidade / UF": view["local"],
+        "Última ocorrência": view["ultima_ocorrencia"],
+        "Data ocorrência": view["data_ultima_ocorrencia"],
+    })
+
+    st.caption("Altere a coluna **Pedido** para mover a NF, ou escolha “— sem pedido —” para desvincular. "
+               "Nada é gravado até clicar em **Salvar alterações**.")
+    version = st.session_state.get("ev_version", 0)
+    edited = st.data_editor(
+        original,
+        key=f"ev_editor_{version}_{mode}_{search}",
+        hide_index=True,
+        use_container_width=True,
+        num_rows="fixed",
+        disabled=[c for c in original.columns if c != "Pedido"],
+        column_config={
+            "Pedido": st.column_config.SelectboxColumn(
+                "Pedido ✏️", options=[SEM_PEDIDO] + order_numbers, required=True, width="medium",
+            ),
+        },
+    )
+
+    diff = original.assign(Novo=edited["Pedido"].values)
+    diff = diff[diff["Pedido"] != diff["Novo"]][["NF", "Pedido", "Novo"]]
+    if diff.empty:
+        st.caption("Nenhuma alteração pendente.")
+        return
+
+    st.warning(f"{len(diff)} alteração(ões) pendente(s):")
+    st.dataframe(diff.rename(columns={"Pedido": "De", "Novo": "Para"}), hide_index=True, use_container_width=True)
+    b1, b2, _ = st.columns([1, 1, 3])
+    if b1.button("💾 Salvar alterações", type="primary", use_container_width=True):
+        groups = {}
+        for _, r in diff.iterrows():
+            target = None if r["Novo"] == SEM_PEDIDO else number_to_id[r["Novo"]]
+            groups.setdefault(target, []).append(r["NF"])
+        try:
+            for target, nfs in groups.items():
+                set_invoices_order(nfs, target)
+            details = "; ".join(f"NF {r['NF']}: {r['Pedido']} → {r['Novo']}" for _, r in diff.iterrows())
+            audit("INVOICES_RELINKED", details)
+            st.session_state["ev_version"] = version + 1
+            flash(f"{len(diff)} vínculo(s) atualizado(s).")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Não foi possível salvar: {exc}")
+    if b2.button("Descartar", use_container_width=True):
+        st.session_state["ev_version"] = version + 1
+        st.rerun()
+
+
+def _tab_editar_pedido(orders):
+    if orders.empty:
+        st.info("Nenhum pedido cadastrado.")
+        return
+
+    labels = {
+        int(r["id"]): f"{r['order_number']} · início {fmt_date_br(r['expedition_start'])} · {r['qtd_nfs']} NF(s)"
+        for _, r in orders.iterrows()
+    }
+    if st.session_state.get("ep_order") not in labels:
+        st.session_state.pop("ep_order", None)
+    oid = st.selectbox("Pedido (digite para buscar)", list(labels.keys()), format_func=lambda i: labels[i], key="ep_order")
+    row = orders.loc[orders["id"] == oid].iloc[0]
+    current_number = str(row["order_number"])
+
+    st.markdown("##### Dados do pedido")
+    with st.form(f"ep_form_{oid}", border=True):
+        c1, c2 = st.columns(2)
+        new_number = c1.text_input("Número do pedido", value=current_number)
+        start_dt = pd.to_datetime(row["expedition_start"], errors="coerce")
+        new_start = c2.date_input(
+            "Início da expedição",
+            value=start_dt.date() if pd.notna(start_dt) else date.today(),
+            format="DD/MM/YYYY",
         )
-        selected_nfs = st.multiselect("Selecione uma ou mais NFs", nfs["nf_number"].astype(str).tolist())
-        if st.button("Vincular NFs selecionadas", type="primary", disabled=not selected_nfs):
-            for nf in selected_nfs:
-                DB.table("invoices").update({"order_id": selected_order_id}).eq("nf_number", nf).execute()
-            audit("INVOICES_LINKED", f"Pedido ID {selected_order_id}; NFs: {', '.join(selected_nfs)}")
-            st.success(f"{len(selected_nfs)} NF(s) vinculada(s) ao pedido.")
+        save = st.form_submit_button("Salvar dados do pedido", type="primary")
+    if save:
+        new_number = new_number.strip()
+        if not new_number:
+            st.error("Informe o número do pedido.")
+        else:
+            try:
+                DB.table("orders").update({
+                    "order_number": new_number,
+                    "expedition_start": new_start.isoformat(),
+                }).eq("id", oid).execute()
+                audit("ORDER_UPDATED", f"Pedido {current_number} → {new_number}; início {new_start.isoformat()}.")
+                flash("Pedido atualizado.")
+                st.rerun()
+            except Exception as exc:
+                if "duplicate" in str(exc).lower() or "unique" in str(exc).lower():
+                    st.error("Já existe outro pedido com esse número.")
+                else:
+                    st.error(f"Não foi possível atualizar: {exc}")
+
+    base = load_link_table()
+    linked = base[base["order_id"] == oid]
+    st.markdown(f"##### Notas fiscais deste pedido ({len(linked)})")
+    if linked.empty:
+        st.caption("Nenhuma NF vinculada.")
+    else:
+        st.dataframe(
+            linked[["nf_number", "destinatario", "local", "ultima_ocorrencia"]].rename(columns={
+                "nf_number": "NF", "destinatario": "Destinatário", "local": "Cidade / UF",
+                "ultima_ocorrencia": "Última ocorrência",
+            }),
+            hide_index=True, use_container_width=True,
+        )
+        c1, c2, c3 = st.columns([2, 2, 1])
+        sel = c1.multiselect("NFs para mover ou remover", linked["nf_number"].tolist(), key=f"ep_sel_{oid}")
+        others = [n for n in orders["order_number"].astype(str).tolist() if n != current_number]
+        target = c2.selectbox("Destino", [SEM_PEDIDO] + others, key=f"ep_target_{oid}")
+        c3.write("")
+        if c3.button("Aplicar", disabled=not sel, use_container_width=True, key=f"ep_apply_{oid}"):
+            if target == SEM_PEDIDO:
+                set_invoices_order(sel, None)
+                audit("INVOICE_UNLINKED", f"Pedido {current_number}; NFs desvinculadas: {', '.join(sel)}")
+                flash(f"{len(sel)} NF(s) desvinculada(s).")
+            else:
+                tid = int(orders.loc[orders["order_number"].astype(str) == target, "id"].iloc[0])
+                set_invoices_order(sel, tid)
+                audit("INVOICE_MOVED", f"NFs {', '.join(sel)}: {current_number} → {target}")
+                flash(f"{len(sel)} NF(s) movida(s) para o pedido {target}.")
             st.rerun()
 
-elif page == "📥 Importar rastreio":
+    free = base[base["order_id"].isna()]["nf_number"].tolist()
+    st.markdown("##### Adicionar NFs livres")
+    if not free:
+        st.caption("Não há NFs sem pedido no momento.")
+    else:
+        c1, c2 = st.columns([4, 1])
+        add = c1.multiselect("NFs sem pedido", free, key=f"ep_add_{oid}")
+        c2.write("")
+        if c2.button("Adicionar", type="primary", disabled=not add, use_container_width=True, key=f"ep_addbtn_{oid}"):
+            set_invoices_order(add, oid)
+            audit("INVOICES_LINKED", f"Pedido {current_number}; NFs: {', '.join(add)}")
+            flash(f"{len(add)} NF(s) adicionada(s) ao pedido {current_number}.")
+            st.rerun()
+
+    if CURRENT_USER.get("role") == "admin":
+        with st.expander("🗑️ Excluir pedido"):
+            st.write(f"O pedido **{current_number}** será excluído e suas {len(linked)} NF(s) ficarão sem pedido. "
+                     "O histórico de rastreio das NFs é mantido.")
+            confirm = st.checkbox("Confirmo a exclusão deste pedido", key=f"ep_confirm_{oid}")
+            if st.button("Excluir pedido", disabled=not confirm, key=f"ep_del_{oid}"):
+                try:
+                    DB.table("orders").delete().eq("id", oid).execute()
+                    audit("ORDER_DELETED", f"Pedido {current_number} excluído; NFs liberadas: {len(linked)}.")
+                    st.session_state.pop("ep_order", None)
+                    flash(f"Pedido {current_number} excluído.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Não foi possível excluir: {exc}")
+
+
+def page_editar_vinculos():
     require_role("admin", "operator")
-    st.subheader("Importação diária da planilha da transportadora")
+    page_header("Editar vínculos", "Mova, remova ou corrija vínculos entre pedidos e notas fiscais")
+    orders = load_orders()
+    tab_nf, tab_pedido = st.tabs(["✏️ Editar por nota fiscal", "📦 Editar por pedido"])
+    with tab_nf:
+        _tab_editar_por_nf(orders)
+    with tab_pedido:
+        _tab_editar_pedido(orders)
+
+
+def page_importar():
+    require_role("admin", "operator")
+    page_header("Importar rastreio", "Importação diária da planilha da transportadora")
     st.write("Reimporte o arquivo completo diariamente. O histórico não é duplicado e os vínculos de NF são preservados.")
     uploaded = st.file_uploader("Selecione o CSV exportado pela transportadora", type=["csv"])
     if uploaded is not None:
@@ -928,12 +1329,12 @@ elif page == "📥 Importar rastreio":
             if missing:
                 st.error("O arquivo não contém as colunas esperadas: " + ", ".join(sorted(missing)))
             else:
-                nf_count = preview_df["Notas Fiscais"].apply(split_nfs).apply(len).sum()
-                multi_count = (preview_df["Notas Fiscais"].apply(split_nfs).apply(len) > 1).sum()
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Linhas no arquivo", len(preview_df))
-                c2.metric("NFs encontradas", int(nf_count))
-                c3.metric("Linhas com várias NFs", int(multi_count))
+                counts = preview_df["Notas Fiscais"].apply(split_nfs).apply(len)
+                kpi_cards([
+                    ("Linhas no arquivo", len(preview_df)),
+                    ("NFs encontradas", int(counts.sum())),
+                    ("Linhas com várias NFs", int((counts > 1).sum())),
+                ])
                 st.caption(f"Formato reconhecido: codificação {enc}, separador {repr(sep)}")
                 cols = [c for c in ["Data Frete", "Notas Fiscais", "Destinatário", "Prazo Entrega", "Última ocorrência", "Data última ocorrência"] if c in preview_df.columns]
                 st.dataframe(preview_df[cols].head(30), use_container_width=True, hide_index=True)
@@ -942,16 +1343,16 @@ elif page == "📥 Importar rastreio":
                         result = import_csv(preview_df, uploaded.name)
                     audit("TRACKING_IMPORTED", f"Arquivo {uploaded.name}; {result['linhas']} linhas; {result['nfs_lidas']} NFs.")
                     st.success("Importação concluída.")
-                    c1, c2, c3, c4 = st.columns(4)
-                    c1.metric("Linhas lidas", result["linhas"])
-                    c2.metric("NFs lidas", result["nfs_lidas"])
-                    c3.metric("Novas NFs", result["novas_nfs"])
-                    c4.metric("Novos históricos", result["novos_registros_historico"])
-                    st.info(f"{result['rastreamentos_atualizados']} rastreamento(s) atual(is) inserido(s) ou atualizado(s).")
+                    kpi_cards([
+                        ("Linhas lidas", result["linhas"]),
+                        ("NFs lidas", result["nfs_lidas"]),
+                        ("Novas NFs", result["novas_nfs"]),
+                        ("Novos históricos", result["novos_registros_historico"]),
+                        ("Rastreios atualizados", result["rastreamentos_atualizados"]),
+                    ])
         except Exception as exc:
             st.error(f"Erro ao importar: {exc}")
 
-    st.divider()
     st.subheader("Últimas importações")
     imports_rows = fetch_all(DB, "imports", "filename,imported_at,rows_read,nf_mentions,new_history_records", order="id", desc=True)
     imports_df = df_from(imports_rows[:20])
@@ -963,56 +1364,36 @@ elif page == "📥 Importar rastreio":
             "nf_mentions": "NFs lidas", "new_history_records": "Novos históricos",
         }), use_container_width=True, hide_index=True)
 
-elif page == "🕘 Histórico":
-    st.subheader("Histórico de rastreio por nota fiscal")
-    invoices = fetch_all(DB, "invoices", "nf_number", order="nf_number")
-    all_nfs = [r["nf_number"] for r in invoices]
-    if not all_nfs:
-        st.info("Importe um CSV para consultar o histórico.")
-    else:
-        nf = st.selectbox("Nota fiscal", all_nfs)
-        hist = load_history(nf)
-        if hist.empty:
-            st.info("Sem histórico para esta NF.")
+
+def page_minha_senha():
+    page_header("Minha senha", "Altere a senha do seu acesso")
+    with st.form("my_password", clear_on_submit=True, border=True):
+        current = st.text_input("Senha atual", type="password")
+        new1 = st.text_input("Nova senha", type="password")
+        new2 = st.text_input("Confirme a nova senha", type="password")
+        submitted = st.form_submit_button("Alterar senha", type="primary")
+    if submitted:
+        if len(new1) < 8:
+            st.error("A nova senha deve ter pelo menos 8 caracteres.")
+        elif new1 != new2:
+            st.error("A confirmação não confere com a nova senha.")
         else:
-            st.dataframe(hist, use_container_width=True, hide_index=True)
+            try:
+                anon_client().auth.sign_in_with_password({"email": CURRENT_USER.get("email"), "password": current})
+            except Exception:
+                st.error("Senha atual incorreta.")
+                return
+            try:
+                DB.auth.update_user({"password": new1})
+                audit("PASSWORD_CHANGED", "Usuário alterou a própria senha.")
+                st.success("Senha alterada com sucesso.")
+            except Exception as exc:
+                st.error(f"Não foi possível alterar a senha: {exc}")
 
-elif page == "⚙️ Gerenciar vínculos":
-    require_role("admin", "operator")
-    st.subheader("Gerenciar NFs já vinculadas")
-    linked = load_linked()
-    if linked.empty:
-        st.info("Ainda não há NFs vinculadas.")
-    else:
-        st.dataframe(
-            linked[["order_number", "nf_number", "destinatario", "ultima_ocorrencia"]].rename(columns={
-                "order_number": "Pedido", "nf_number": "NF", "destinatario": "Destinatário", "ultima_ocorrencia": "Última ocorrência",
-            }),
-            use_container_width=True,
-            hide_index=True,
-        )
-        labels = [f"Pedido {r['order_number']} — NF {r['nf_number']}" for _, r in linked.iterrows()]
-        selected = st.selectbox("Selecione um vínculo para alterar", labels)
-        idx = labels.index(selected)
-        nf = str(linked.iloc[idx]["nf_number"])
-        orders = load_orders()
-        target_labels = ["— Deixar NF sem pedido —"] + orders["order_number"].astype(str).tolist()
-        target = st.selectbox("Novo destino da NF", target_labels)
-        if st.button("Salvar alteração"):
-            if target == "— Deixar NF sem pedido —":
-                DB.table("invoices").update({"order_id": None}).eq("nf_number", nf).execute()
-                audit("INVOICE_UNLINKED", f"NF {nf} desvinculada.")
-                st.success(f"NF {nf} desvinculada.")
-            else:
-                order_id = int(orders.loc[orders["order_number"].astype(str) == target, "id"].iloc[0])
-                DB.table("invoices").update({"order_id": order_id}).eq("nf_number", nf).execute()
-                audit("INVOICE_MOVED", f"NF {nf} movida para pedido {target}.")
-                st.success(f"NF {nf} movida para o pedido {target}.")
-            st.rerun()
 
-elif page == "👥 Usuários":
+def page_usuarios():
     require_role("admin")
-    st.subheader("Usuários e permissões")
+    page_header("Administração", "Usuários, permissões e auditoria")
     tab1, tab2 = st.tabs(["Usuários", "Auditoria"])
 
     with tab1:
@@ -1055,7 +1436,7 @@ elif page == "👥 Usuários":
                             "is_active": True,
                         }).eq("id", str(created.id)).execute()
                         audit("USER_CREATED", f"Usuário {new_username.strip()} criado como {role_map[new_role_label]}.")
-                        st.success("Usuário criado.")
+                        flash("Usuário criado.")
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Não foi possível criar o usuário: {exc}")
@@ -1102,7 +1483,7 @@ elif page == "👥 Usuários":
                         if new_pwd:
                             service_client().auth.admin.update_user_by_id(str(selected_id), {"password": new_pwd})
                         audit("USER_UPDATED", f"Usuário {selected_row['username']} atualizado.")
-                        st.success("Usuário atualizado.")
+                        flash("Usuário atualizado.")
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Não foi possível atualizar o usuário: {exc}")
@@ -1117,5 +1498,52 @@ elif page == "👥 Usuários":
                 "created_at": "Data/hora", "username": "Usuário", "action": "Ação", "details": "Detalhes"
             }), use_container_width=True, hide_index=True)
 
-st.sidebar.divider()
-st.sidebar.caption("Desenvolvido por @Marco Antonio")
+
+# -----------------------------
+# Navegação (barra lateral)
+# -----------------------------
+if LOGO_SIDEBAR.exists():
+    st.logo(str(LOGO_SIDEBAR))
+
+role = CURRENT_USER.get("role")
+sections = {
+    "Consulta": [
+        st.Page(page_painel, title="Painel", icon=":material/dashboard:", url_path="painel", default=True),
+        st.Page(page_kanban, title="Kanban", icon=":material/view_kanban:", url_path="kanban"),
+        st.Page(page_historico, title="Histórico", icon=":material/history:", url_path="historico"),
+    ],
+}
+if role in ("admin", "operator"):
+    sections["Operação"] = [
+        st.Page(page_novo_pedido, title="Novo pedido", icon=":material/add_box:", url_path="novo-pedido"),
+        st.Page(page_vincular, title="Vincular NFs", icon=":material/link:", url_path="vincular"),
+        st.Page(page_editar_vinculos, title="Editar vínculos", icon=":material/edit_note:", url_path="editar-vinculos"),
+        st.Page(page_importar, title="Importar rastreio", icon=":material/upload_file:", url_path="importar"),
+    ]
+conta = [st.Page(page_minha_senha, title="Minha senha", icon=":material/key:", url_path="minha-senha")]
+if role == "admin":
+    conta.append(st.Page(page_usuarios, title="Administração", icon=":material/admin_panel_settings:", url_path="administracao"))
+sections["Conta"] = conta
+
+nav = st.navigation(sections)
+
+with st.sidebar:
+    st.divider()
+    st.markdown(
+        f'<div class="zf-usercard"><div class="nm">{html.escape(CURRENT_USER.get("full_name") or CURRENT_USER.get("username") or "")}</div>'
+        f'<div class="rl">@{html.escape(str(CURRENT_USER.get("username") or ""))} · {html.escape(ROLE_LABELS.get(role, role or ""))}</div></div>',
+        unsafe_allow_html=True,
+    )
+    b1, b2 = st.columns(2)
+    if b1.button("Atualizar", icon=":material/refresh:", use_container_width=True):
+        st.rerun()
+    if b2.button("Sair", icon=":material/logout:", use_container_width=True):
+        audit("LOGOUT", "Logout realizado.")
+        try:
+            DB.auth.sign_out()
+        except Exception:
+            pass
+        clear_session()
+        st.rerun()
+
+nav.run()
